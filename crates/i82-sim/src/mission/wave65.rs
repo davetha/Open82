@@ -82,6 +82,7 @@ fn wave65_unified_prop_break_idempotency_and_collider_removal() {
             sound: "break.wav".into(),
             broken: false,
             impact_velocity: Vec3::ZERO,
+            rammed: false,
         });
         let support = center + Vec3::Y * 5.;
         deck(world, id, support, Quat::IDENTITY);

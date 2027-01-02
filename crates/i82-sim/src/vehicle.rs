@@ -4046,16 +4046,21 @@ fn integrate_vehicle(
                 }
                 // 0x10062e02 precedes the first rigid-body pass at 0x10062e7a.
                 let r_c = cworld - cg_world;
+                // 0x10064c54 turns the corner about the car's origin for the slip, and the
+                // friction acts in the second pass.
                 let friction = scrape_force(
-                    v.velocity + v.angular_velocity.cross(r_c),
+                    v.velocity + v.angular_velocity.cross(cworld - v.position),
                     cg.normal,
                     up_world.dot(cg.normal),
                     v.destroyed,
                     f_n,
                 );
-                let force = cg.normal * f_n + friction;
+                let force = cg.normal * f_n;
+                let to_body = rot_mat.transpose();
                 force_pass1 += force;
-                torque_pass1_body += rot_mat.transpose() * r_c.cross(force);
+                torque_pass1_body += to_body * r_c.cross(force);
+                force_pass2 += friction;
+                torque_pass2_body += to_body * r_c.cross(friction);
             }
         } else {
             v.prev_bumper_pen[ci] = 0.0;
@@ -4299,8 +4304,11 @@ fn integrate_vehicle(
         && v.velocity.length_squared() < 0.2 * 0.2
         && w0.length_squared() < 0.1;
     // The same place puts a wreck to rest that lies on the ground, until something pushes it.
-    let wreck_rests =
-        v.destroyed && corner_hit && v0.length_squared() < 0.2 * 0.2 && w0.length_squared() < 0.1;
+    let wreck_rests = v.destroyed
+        && was_grounded
+        && corner_hit
+        && v0.length_squared() < 0.2 * 0.2
+        && w0.length_squared() < 0.1;
     if wreck_rests {
         v.velocity = Vec3::ZERO;
         v.angular_velocity = Vec3::ZERO;
@@ -4333,10 +4341,11 @@ fn integrate_vehicle(
     let w_mid = (w0 + v.angular_velocity) * 0.5;
     let previous_position = v.position;
     let previous_rotation = v.rotation;
-    let cg_next = cg_world + v_mid * dt;
-    v.rotation = integrate_rotation(v.rotation, w_mid, dt);
-
-    v.position = cg_next - v.rotation * v.spec.cg_local;
+    if !wreck_rests {
+        let cg_next = cg_world + v_mid * dt;
+        v.rotation = integrate_rotation(v.rotation, w_mid, dt);
+        v.position = cg_next - v.rotation * v.spec.cg_local;
+    }
 
     v.position.x = v.position.x.clamp(32.0, 4064.0);
     v.position.z = v.position.z.clamp(32.0, 4064.0);

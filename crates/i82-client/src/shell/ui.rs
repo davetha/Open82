@@ -926,6 +926,11 @@ pub fn rebuild_shell_ui_system(
         } else {
             Display::None
         };
+        let slim = (ui_q.window_q.single()).is_ok_and(|w| w.width() < 520.0);
+        let side = Val::Percent(if slim { 4.0 } else { 20.0 });
+        (chat_node.left, chat_node.right) = (side, side);
+        // Above the lamps and gauges of an upright phone.
+        chat_node.bottom = Val::Px(if slim { 220.0 } else { 130.0 });
         if show_chat {
             let chan_lbl = match shell.mp_chat_channel {
                 1 => "[TEAM]".to_string(),
@@ -945,7 +950,11 @@ pub fn rebuild_shell_ui_system(
             };
             commands.spawn((
                 ChildOf(chat_ent),
-                Text::new(format!("{chan_lbl} (Tab=Channel):")),
+                Text::new(if slim {
+                    format!("{chan_lbl}:")
+                } else {
+                    format!("{chan_lbl} (Tab=Channel):")
+                }),
                 TextFont {
                     font_size: FontSize::Px(12.5),
                     ..default()
@@ -1235,9 +1244,10 @@ pub fn rebuild_shell_ui_system(
         }
         _ => {
             let bay_top = if shows_pause_strip(shell) { 54.0 } else { 18.0 };
-            // In a room the notes come and go all the time, so their place stays free.
+            // Notes come and go in a room and after a garage visit, so their place stays free.
             let bay_bottom = if shell.loading_error.is_some()
                 || shell.status_message.is_some()
+                || shell.screen == ShellScreen::MatchResult
                 || (shell.screen == ShellScreen::Multiplayer && net.current_room_id.is_some())
             {
                 142.0
@@ -4896,7 +4906,7 @@ fn render_garage_screen(
     let rows = match shell.trip_balance(catalog) {
         // The cash box of the original (shell 0x1001377a).
         Some(left) => {
-            let had = if shell.credit_line {
+            let had = if shell.has_credit() {
                 left
             } else {
                 i64::from(shell.trip_cash)
@@ -5513,7 +5523,7 @@ const PAINT_HELP: [&str; 5] = [
 ];
 
 /// Menu pictures on the disc that no screen of the game shows.
-pub const LOST_ART: [(&str, &str); 23] = [
+pub const LOST_ART: [(&str, &str); 27] = [
     ("svcpcr01.rim", "A garage snapshot of a dark car"),
     ("wonplten.rim", "Plate for WON.net, the online service"),
     ("wonpltde.rim", "The same plate in German"),
@@ -5537,6 +5547,10 @@ pub const LOST_ART: [(&str, &str); 23] = [
     ("smpsvlst.rim", "Multiplayer: table for the server list"),
     ("ssl5bx13.rim", "Multiplayer: list of lobbies"),
     ("genbdy_5.tga", "A buzzsaw weapon that was cut"),
+    ("t14trench.bmp", "Wall of a trench at Area 49"),
+    ("lvzaslot.bmp", "Parking lot in Las Vegas"),
+    ("tas_asjh.bmp", "Road with a single line"),
+    ("lazasrw5.bmp", "Runway between cracked dirt"),
 ];
 
 fn render_lost_art(
@@ -5668,7 +5682,7 @@ fn render_lost_features_screen(
         commands,
         parent,
         "Credit Line (the developers' secret: endless trip money, every part for sale)",
-        on_off(shell.credit_line),
+        on_off(shell.has_credit()),
         ShellAction::LostToggleCredit,
         chrome,
     );

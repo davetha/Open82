@@ -937,11 +937,16 @@ impl ShotPuffs {
                 // 0x10067e8f: only the speed along the car counts.
                 let speed = car.velocity.dot(car.forward()).abs();
                 let speed = if skids { speed.max(13.0) } else { speed };
-                if !rolls || speed <= 6.0 || car.prev_wheel_comp[i] <= 0.0 {
+                let single = crate::rides_on_one_track(car);
+                if !rolls || (single && i % 2 == 1) || speed <= 6.0 || car.prev_wheel_comp[i] <= 0.0
+                {
                     last[i] = None;
                     continue;
                 }
-                let hub = car.spec.wheel_offsets[i].with_y(car.wheel_travel[i]);
+                let mut hub = car.spec.wheel_offsets[i].with_y(car.wheel_travel[i]);
+                if single {
+                    hub.x = 0.0;
+                }
                 let hub = car.position + car.rotation * hub;
                 let wet = car.in_water && hub.y - 0.5 < sim.world.water_level;
                 let step = if wet { WHEEL_STEP / 3.0 } else { WHEEL_STEP };

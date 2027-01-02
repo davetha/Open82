@@ -846,6 +846,8 @@ pub struct ShellState {
     pub night_shine: bool,
     /// Lost Feature: the developers' endless trip money.
     pub credit_line: bool,
+    /// The developers' file for it is there. Counts for this run only and is never saved.
+    pub credit_file: bool,
     pub poetry_idx: usize,
     pub bail_out_dive: bool,
     pub mouse_steering: bool,
@@ -1004,6 +1006,7 @@ impl ShellState {
             subtitles_enabled: true,
             bot_thoughts: false,
             night_shine: false,
+            credit_file: false,
             credit_line: false,
             poetry_idx: 0,
             bail_out_dive: false,

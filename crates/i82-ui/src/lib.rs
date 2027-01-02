@@ -3892,6 +3892,10 @@ fn sync_retail_bitmap_hud_system(
     {
         *text = wrap_retail_font(text, strip, metrics).join("\n");
     }
+    // Upright the score sheet starts right below its first line.
+    if narrow && state.show_scoreboard {
+        feed_top_val = None;
+    }
     for (kind, mut img_node, mut node) in &mut banner_img_q {
         let (raw, tint, scale) = match kind {
             HudBitmapBanner::FeedTop => (

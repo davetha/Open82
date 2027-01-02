@@ -555,6 +555,9 @@ pub enum ClientPacket {
     BreakProp {
         prop_id: u32,
         velocity: [f32; 3],
+        /// How loud a car hit it. Missing for a shot or a blast.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ram: Option<f32>,
     },
     ModeSync {
         mode: String,
@@ -824,6 +827,8 @@ pub enum ServerPacket {
         peer_id: u32,
         prop_id: u32,
         velocity: [f32; 3],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ram: Option<f32>,
     },
     ModeSync {
         from_peer_id: u32,
@@ -2972,7 +2977,7 @@ impl MpHub {
                                 }
                             }
                         }
-                        ClientPacket::BreakProp { prop_id, velocity } => {
+                        ClientPacket::BreakProp { prop_id, velocity, ram } => {
                             if let Some(rk) = &joined_room {
                                 let mut rooms = self.rooms.write().await;
                                 if let Some(r) = rooms.get_mut(rk) {
@@ -2986,6 +2991,7 @@ impl MpHub {
                                             peer_id,
                                             prop_id,
                                             velocity,
+                                            ram,
                                         })
                                     {
                                         let _ = r.tx.send(RoomMessage::to_room(j));
@@ -3100,6 +3106,7 @@ impl MpHub {
                                                 r.broken_props.clear();
                                                 r.hurt_props.clear();
                                                 r.active_hazards.clear();
+                                                r.car_wanted.clear();
                                                 r.bot_poses.clear();
                                             }
                                             r.latest_mode_sync = None;
@@ -3232,6 +3239,7 @@ impl MpHub {
                                             r.hurt_props.clear();
                                             r.fresh_scenery = Some(Instant::now() + OLD_NEWS);
                                             r.active_hazards.clear();
+                                            r.car_wanted.clear();
                                             r.bot_poses.clear();
                                             r.latest_mode_sync = None;
                                             r.launched = r.sync_launch;
@@ -3361,6 +3369,7 @@ impl MpHub {
                                             r.hurt_props.clear();
                                             r.fresh_scenery = Some(Instant::now() + OLD_NEWS);
                                             r.active_hazards.clear();
+                                            r.car_wanted.clear();
                                             r.bot_poses.clear();
                                             r.latest_mode_sync = None;
                                             r.launched = r.sync_launch;
@@ -6083,6 +6092,7 @@ Vehicle_Data {
                 .send(&ClientPacket::BreakProp {
                     prop_id,
                     velocity: [0.0, 4.0, 14.0],
+                    ram: None,
                 })
                 .await;
         }
@@ -6384,11 +6394,12 @@ Vehicle_Data {
         let break_pkt = ClientPacket::BreakProp {
             prop_id: 42,
             velocity: [0.0, 4.0, 12.0],
+            ram: Some(0.25),
         };
         host.send(&break_pkt).await;
         host.send(&break_pkt).await;
         peer.expect("bridge prop_broken relayed", |p| {
-            matches!(p, ServerPacket::PropBroken { prop_id: 42, .. })
+            matches!(p, ServerPacket::PropBroken { prop_id: 42, ram: Some(r), .. } if *r == 0.25)
         })
         .await;
 
@@ -6527,21 +6538,25 @@ Vehicle_Data {
         p1.send(&ClientPacket::BreakProp {
             prop_id: 101,
             velocity: [1.0, 2.0, 3.0],
+            ram: None,
         })
         .await;
         p2.send(&ClientPacket::BreakProp {
             prop_id: 102,
             velocity: [4.0, 5.0, 6.0],
+            ram: None,
         })
         .await;
         p2.send(&ClientPacket::BreakProp {
             prop_id: 101,
             velocity: [9.0, 9.0, 9.0],
+            ram: None,
         })
         .await;
         p1.send(&ClientPacket::BreakProp {
             prop_id: 103,
             velocity: [0.0, 3.0, 0.0],
+            ram: None,
         })
         .await;
 

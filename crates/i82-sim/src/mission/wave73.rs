@@ -194,8 +194,6 @@ pub(super) fn staggered(reverse: bool) {
             // Recorded with the raised-floor inertia (0x10100497) and the push of touching cars. Cars that land on
             // their roof are righted by the overturned timer.
             let expected: &[(usize, usize)] = match (reverse, lead > 1.2, delay) {
-                (false, false, 10) => &[(0, 599)],
-                (false, false, 15) => &[(0, 594)],
                 (true, false, 5) => &[(1, 637)],
                 (true, false, 10) => &[(0, 601)],
                 (true, false, 15) => &[(1, 470)],

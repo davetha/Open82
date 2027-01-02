@@ -60,6 +60,36 @@ impl BotOnFoot {
 }
 
 impl SimSession {
+    /// The host before us left while this bot was walking: it goes on from the pose we saw.
+    pub(crate) fn adopt_walking_bot(&mut self, index: usize) {
+        let car = &mut self.vehicles[index];
+        let Some(at) = (self.remote_pedestrians.iter()).position(|p| p.peer_id == car.id) else {
+            return;
+        };
+        let seen = self.remote_pedestrians.swap_remove(at);
+        self.remote_ped_targets.remove(&car.id);
+        car.occupied = false;
+        car.driver_lost = true;
+        let mut ped = PedestrianState {
+            position: seen.position,
+            velocity: seen.velocity,
+            yaw: seen.yaw,
+            grounded: seen.grounded,
+            driver_team: Some(car.team),
+            ..Default::default()
+        };
+        if seen.is_dead() {
+            ped.health = 0.;
+            ped.collapse();
+        }
+        self.bots_on_foot.push(BotOnFoot {
+            id: car.id,
+            rest: (ped.position, 0.),
+            ped,
+            goal: None,
+        });
+    }
+
     pub(crate) fn step_bots_on_foot(&mut self, blasts: &[BlastSource], dt: f32) {
         let online = self.local_peer_id.is_some();
         let steers = self.mission_runtime.is_none() && (!online || self.mp_is_host);
@@ -180,11 +210,13 @@ impl SimSession {
         self.bots_on_foot = bots;
     }
 
-    fn usable_on_foot(&self, id: u32, v: &VehicleState) -> bool {
+    pub(crate) fn usable_on_foot(&self, id: u32, v: &VehicleState) -> bool {
         MissionRuntime::usable(v)
             && (v.occupied || !v.driver_lost || v.id == id)
             && !v.mission_hidden
             && v.regen.is_none()
+            // Another player has been told they get this car.
+            && !v.promised
             // A player on foot wants to come back to the car they parked.
             && !self.remote_vehicle_ids.contains(&v.id)
     }

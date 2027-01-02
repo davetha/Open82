@@ -237,6 +237,14 @@ impl FlightState {
         // 0x101ad910..0x101adac7 compares the forward dot with the
         // quaternion's scalar component, i.e. cos of *half* the step.
         if dot > (0.5 * f64::from(turn)).cos() as f32 {
+            // 0x101adad6..0x101adcea rebuilds the side with this sign, whatever the last turn was.
+            if let Motion::Missile { right, .. } = &mut self.motion {
+                *right = if desired.y < 0.99 {
+                    Vec3::new(desired.z, 0., desired.x).normalize_or(Vec3::X)
+                } else {
+                    Vec3::X
+                };
+            }
             return desired;
         }
         let axis = if f64::from(dot) > -0.99 {
@@ -396,6 +404,24 @@ mod tests {
             let next = flight.steer(dir, 100., Vec3::ZERO, aim, 1. / 80.);
             assert!((next.x - dir.x) * side > 0., "{side}: {next}");
         }
+    }
+
+    #[test]
+    fn wave350_a_missile_on_its_target_forgets_its_last_side() {
+        let mut flight = FlightState {
+            motion: Motion::Missile {
+                right: Vec3::NEG_X,
+                launch_time: None,
+                speed: 100.,
+            },
+            ..Default::default()
+        };
+        let mut steer =
+            |dir, aim: Vec3| flight.steer(dir, 100., Vec3::ZERO, Some(aim * 1000.), 1. / 80.);
+        let dir = steer(Vec3::Z, Vec3::Z);
+        assert_eq!(dir, Vec3::Z);
+        let next = steer(dir, Vec3::new(0.6, 0., 0.8));
+        assert!((next.x - 0.124_675).abs() < 1e-5, "{next}");
     }
 
     #[test]

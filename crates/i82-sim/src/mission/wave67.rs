@@ -336,6 +336,7 @@ fn wave67_overlapping_span_salvo() {
             sound: String::new(),
             broken: false,
             impact_velocity: Vec3::ZERO,
+            rammed: false,
         });
     }
     assert_eq!(sim.world.sample_ground(p).height, p.y);

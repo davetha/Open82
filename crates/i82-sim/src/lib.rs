@@ -2238,6 +2238,7 @@ impl SimSession {
                         self.vehicle_weapons[idx] = weapons;
                         self.vehicle_specials[idx] = specials;
                     }
+                    self.adopt_walking_bot(idx);
                 }
                 continue;
             }
@@ -2283,8 +2284,14 @@ impl SimSession {
     }
 
     fn team_size(&self, team: i32, without: u32) -> usize {
+        // A player on foot left a car of no team behind, but still plays for theirs.
+        let walks = self.player_control == ControlMode::OnFoot && self.local_peer_id.is_some();
+        let own = walks.then(|| self.vehicles.first().map(|v| v.id)).flatten();
+        let user = own.is_some() && self.pedestrian.driver_team == Some(team);
         let cars = self.vehicles.iter();
-        cars.filter(|v| v.team == team && v.id != without).count()
+        cars.filter(|v| v.team == team && v.id != without && Some(v.id) != own)
+            .count()
+            + usize::from(user)
     }
 
     /// The smallest team as it is without this bot.
@@ -2317,6 +2324,9 @@ impl SimSession {
             }
             if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == id) {
                 v.team = team;
+            }
+            if let Some(bot) = self.bots_on_foot.iter_mut().find(|b| b.id == id) {
+                bot.ped.driver_team = Some(team);
             }
             if let Some(row) = self
                 .mode_runtime
@@ -3098,9 +3108,10 @@ impl SimSession {
     }
 
     /// Something another player just broke, heard and seen here as well.
-    pub fn hear_remote_prop_broken(&mut self, prop_id: u32, impact_vel: Vec3) {
+    /// `ram` is how loud a car hit it, none for a shot or a blast.
+    pub fn hear_remote_prop_broken(&mut self, prop_id: u32, impact_vel: Vec3, ram: Option<f32>) {
         let start = self.events.len();
-        self.apply_remote_prop_broken(prop_id, impact_vel);
+        self.break_remote_prop(prop_id, impact_vel, ram);
         if self.events.len() > start {
             self.peer_broken.insert(prop_id);
         }
@@ -3114,15 +3125,17 @@ impl SimSession {
 
     /// What had been broken before this player came in: no noise about it.
     pub fn apply_remote_prop_broken(&mut self, prop_id: u32, impact_vel: Vec3) {
+        self.break_remote_prop(prop_id, impact_vel, None);
+    }
+
+    fn break_remote_prop(&mut self, prop_id: u32, impact_vel: Vec3, ram: Option<f32>) {
+        let ram = ram.map(|l| l.clamp(0., 1.));
         if let Some(i) = self
             .world
             .breakables
             .iter()
             .position(|p| p.prop_id == prop_id)
-            && self
-                .world
-                .break_prop(i, impact_vel, &mut self.events)
-                .is_some()
+            && self.world.ram_prop(i, impact_vel, ram, &mut self.events)
         {
             self.refresh_prop_support();
         }
@@ -13471,14 +13484,16 @@ mod tests {
         let at = sim.vehicles[0].position + Vec3::Y * 30.;
         sim.spawn_remote_decoy(7, true, at, Vec3::ZERO);
         let prop = sim.world.breakables[0].prop_id;
-        sim.hear_remote_prop_broken(prop, Vec3::X * 9.);
+        sim.hear_remote_prop_broken(prop, Vec3::X * 9., Some(0.2));
+        assert!(sim.world.breakables[0].rammed);
         let heard = sim.step(FIXED_DT, &PlayerCommand::default());
         let count = |what: fn(&SimEvent) -> bool| heard.iter().filter(|e| what(e)).count();
         assert_eq!(
             count(|e| matches!(e, SimEvent::CountermeasureDeployed { .. })),
             1
         );
-        assert_eq!(count(|e| matches!(e, SimEvent::PropBroken { .. })), 1);
+        let ram = |e: &SimEvent| matches!(e, SimEvent::PropBroken { rammed: true, loudness, .. } if *loudness == 0.2);
+        assert_eq!(count(ram), 1);
         assert!(sim.broken_by_peer(prop));
         assert!(
             !sim.step(FIXED_DT, &PlayerCommand::default())

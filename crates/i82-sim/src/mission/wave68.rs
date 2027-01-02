@@ -212,6 +212,7 @@ fn supported_session(weapon_only: bool) -> SimSession {
         sound: String::new(),
         broken: false,
         impact_velocity: Vec3::ZERO,
+        rammed: false,
     });
     sim.vehicles[0].reset_at(SPAN, Quat::IDENTITY);
     for _ in 0..80 {

@@ -2623,11 +2623,18 @@ impl SkidSample {
         {
             return None;
         }
-        let mount = v.spec.wheel_offsets[wheel];
+        let mut mount = v.spec.wheel_offsets[wheel];
+        if rides_on_one_track(v) {
+            // One mark for both wheels of an axle.
+            if wheel % 2 == 1 {
+                return None;
+            }
+            mount.x = 0.0;
+        }
         let probe = v.position + v.rotation * mount.with_y(v.wheel_travel[wheel]);
         let ground = ground_at(probe);
         // Align the tread across travel even when the chassis is sliding sideways.
-        let lateral = v.velocity.cross(Vec3::Y).normalize_or(v.right());
+        let lateral = v.velocity.cross(ground.normal).normalize_or(v.right());
         Some(Self {
             // Above the crossings, which are lifted 5 cm, and below oil and fire.
             center: probe.with_y(ground.height + 0.07),
@@ -2636,6 +2643,12 @@ impl SkidSample {
             distance: 0.0,
         })
     }
+}
+
+/// The cut motorcycle borrows the four wheels of a car, and is narrower than any of them.
+/// The player's own goes by the name of a custom car.
+pub(crate) fn rides_on_one_track(v: &VehicleState) -> bool {
+    v.spec.no_cockpit && v.spec.half_width <= 0.5
 }
 
 #[derive(Default)]
@@ -2726,6 +2739,17 @@ impl ActiveSim {
                 continue;
             };
             let strip = self.skid_tracks.entry(key).or_default();
+            // Not straight through a crest or across a ditch between two pictures.
+            if let Some(last) = strip.samples.last()
+                && last.center.distance(sample.center) > 0.6
+            {
+                let middle = last.center.midpoint(sample.center);
+                let ground = sim.world.sample_ground(middle).height + 0.07;
+                if (ground - middle.y).abs() > 0.15 {
+                    strip.samples.clear();
+                    strip.mesh = None;
+                }
+            }
             if !strip.push(sample, now) {
                 continue;
             }
@@ -4462,7 +4486,22 @@ fn cinematic_view(
     view: u8,
 ) -> (Vec3, Vec3) {
     let [front, _, rear, _] = spec.wheel_offsets;
+    let flies = spec.locomotion == i82_sim::vehicle::ChassisLocomotion::HoverAircraft;
     let (at, dir) = match view {
+        // No wheels to look past: beside the hull, ahead and back, and from below the nose.
+        0 | 1 if flies => {
+            let back = if view == 0 { -1. } else { 1. };
+            let at = Vec3::new(
+                spec.bbox_max.x + 1.2,
+                spec.bbox_center.y,
+                spec.half_length * 0.9 * back,
+            );
+            (at, Vec3::new(-0.35, 0., -back))
+        }
+        2 if flies => (
+            Vec3::new(0., spec.bbox_min.y - 0.3, spec.bbox_max.z),
+            Vec3::Z,
+        ),
         0 => (Vec3::new(front.x + 1., 0.6, front.z - 1.), Vec3::Z),
         1 => (Vec3::new(rear.x + 1., 0.6, rear.z + 1.), Vec3::NEG_Z),
         2 => (Vec3::new(0., 0.34, front.z - 0.2), Vec3::Z),
@@ -4565,7 +4604,7 @@ fn chase_camera_pose_from_sim(sim_res: &ActiveSim, clear: &mut f32) -> (Vec3, Ve
         let (raw_pos, target) = match mode {
             CameraMode::Hood => (
                 pos + rot * hood_mount(&v.spec),
-                pos + fwd * 30.0 + Vec3::Y * 1.25,
+                pos + rot * (hood_mount(&v.spec) + Vec3::Z * 30.0),
             ),
             CameraMode::Interior => {
                 let look_dir = v.spec.cockpit_look - v.spec.cockpit_eye;
@@ -4606,7 +4645,8 @@ fn chase_camera_pose_from_sim(sim_res: &ActiveSim, clear: &mut f32) -> (Vec3, Ve
         if mode == CameraMode::Interior {
             (raw_pos, target)
         } else if mode == CameraMode::Hood {
-            (hood_eye(&sim.world, rot, raw_pos), target)
+            let eye = hood_eye(&sim.world, rot, raw_pos);
+            (eye, eye + target - raw_pos)
         } else {
             let pivot = pos + Vec3::Y * (v.spec.half_height * 0.78 + 0.30);
             let eye = clamp_camera_against_world(&sim.world, pivot, raw_pos);
@@ -4683,6 +4723,10 @@ fn hood_mount(spec: &i82_sim::vehicle::VehiclePhysicsSpec) -> Vec3 {
     // The mast of the helicopter stands in the usual place.
     let flies = spec.locomotion == i82_sim::vehicle::ChassisLocomotion::HoverAircraft;
     let ahead = spec.half_length * if flies { 0.65 } else { 0.28 };
+    // In a bus the driver sits further ahead than that and there is no hood to look over.
+    if !flies && spec.pov_local.z > ahead {
+        return Vec3::new(0.0, spec.pov_local.y, spec.bbox_max.z + 0.1);
+    }
     Vec3::new(0.0, spec.pov_local.y + 0.28, ahead)
 }
 
@@ -4693,7 +4737,7 @@ pub fn chase_camera_pose(sim: &SimSession, mode: CameraMode) -> (Vec3, Vec3) {
         let (raw_pos, target) = match mode {
             CameraMode::Hood => (
                 v.position + v.rotation * hood_mount(&v.spec),
-                v.position + fwd * 30.0 + Vec3::Y * 1.25,
+                v.position + v.rotation * (hood_mount(&v.spec) + Vec3::Z * 30.0),
             ),
             CameraMode::Interior => (
                 v.position + v.rotation * v.spec.cockpit_eye,
@@ -5996,8 +6040,12 @@ pub fn step_simulation_system(
                             serde_json::json!(own_vid.and_then(|id| sim_res.session.car_load(id)))
                         ));
                     }
-                    SimEvent::PropBroken { prop_id, .. }
-                        if !sim_res.session.broken_by_peer(*prop_id) =>
+                    SimEvent::PropBroken {
+                        prop_id,
+                        loudness,
+                        rammed,
+                        ..
+                    } if !sim_res.session.broken_by_peer(*prop_id) =>
                     {
                         let vel = sim_res
                             .session
@@ -6008,8 +6056,15 @@ pub fn step_simulation_system(
                             .map(|b| b.impact_velocity)
                             .unwrap_or(Vec3::ZERO);
                         queue_outbound_mp_json(format!(
-                            "{{\"type\":\"break_prop\",\"prop_id\":{prop_id},\"velocity\":[{:.4},{:.4},{:.4}]}}",
-                            vel.x, vel.y, vel.z
+                            "{{\"type\":\"break_prop\",\"prop_id\":{prop_id},\"velocity\":[{:.4},{:.4},{:.4}]{}}}",
+                            vel.x,
+                            vel.y,
+                            vel.z,
+                            if *rammed {
+                                format!(",\"ram\":{loudness:.3}")
+                            } else {
+                                String::new()
+                            }
                         ));
                     }
                     _ => {}
@@ -8351,6 +8406,8 @@ pub fn sync_sim_visuals_system(
         return;
     };
     let sim = &sim_res.session;
+    // A death from the last game must not leave a wreck in this one, whose clock started again.
+    died_at.retain(|_, wreck| wreck.died <= sim.sim_time);
 
     let mut own_wreck = None;
     let own_car = sim.player_vehicle_index().map(|i| sim.vehicles[i].id);
@@ -10982,8 +11039,7 @@ pub fn sync_breakable_props_system(
 
         let floor_y = sim_res.session.world.sample_ground(prop.center).height;
 
-        // Only a car gives an impulse of this size; shots and blasts report other values.
-        let rammed = prop.impact_velocity.length_squared() > 10_000.0;
+        let rammed = prop.rammed;
         let model = resolve_sbx_bytes(&bp.geom_file, vfs.provider.as_ref())
             .and_then(|bytes| Ok(SbxModel::parse(&bytes)?));
         let model = match model {
@@ -12759,11 +12815,11 @@ pub fn camera_controller_system(
         if scripted_film && mission_fov_degrees.is_none() {
             target_fov = film_fov_on_tall_window(target_fov, persp.aspect_ratio);
         }
-        if in_interior && mission_fov_degrees.is_none() {
+        if in_interior && !scripted_film {
             let widen = i82_ui::cockpit_widening(persp.aspect_ratio);
             target_fov = 2.0 * ((target_fov * 0.5).tan() * widen).atan();
         }
-        if active_sim.as_ref().is_some_and(|s| s.binoculars) {
+        if !scripted_film && active_sim.as_ref().is_some_and(|s| s.binoculars) {
             target_fov *= 0.2;
         }
         if (persp.near - target_near).abs() > 1e-4 {
@@ -12857,7 +12913,7 @@ pub fn camera_controller_system(
         // creates a speed- and dt-dependent rubber-band gap that jerks the vehicle up/down and
         // fore/aft whenever browser frame times vary.
         // 0x100c30e0: the cockpit camera banks and rolls with the car.
-        let in_cockpit = sim_res.cam_mode == CameraMode::Interior
+        let in_cockpit = matches!(sim_res.cam_mode, CameraMode::Interior | CameraMode::Hood)
             && !sim_res.binoculars
             && !sim_res.seen_from_outside()
             && !match_end_view_active(&sim_res.session);
@@ -14121,6 +14177,7 @@ fn sync_rear_view_mirror(
     sim: Option<Res<ActiveSim>>,
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     main_fog: Query<&DistanceFog, (With<FlyCamera>, Without<RearViewMirrorCamera>)>,
+    hud: Option<Res<HudState>>,
     mut mirrors: Query<(&mut Camera, &mut Transform, &mut DistanceFog), With<RearViewMirrorCamera>>,
 ) {
     let Ok((mut camera, mut transform, mut fog)) = mirrors.single_mut() else {
@@ -14137,7 +14194,12 @@ fn sync_rear_view_mirror(
         && let Some(pose) = rear_view_pose(sim)
         && let Ok(window) = windows.single()
         && hud_view(sim) != CameraMode::Cinematic
-        && let Some(viewport) = rear_view_viewport_for_mode(window.physical_size(), sim.cam_mode)
+        // Without the dashboard the weapon list hangs where that view puts the mirror.
+        && let bare = hud.is_some_and(|h| h.snapshot.no_cockpit)
+        && let Some(viewport) = rear_view_viewport_for_mode(
+            window.physical_size(),
+            if bare { CameraMode::Chase } else { sim.cam_mode },
+        )
     {
         camera.viewport = Some(viewport);
         camera.is_active = true;
@@ -16489,7 +16551,7 @@ mod wasm_entry {
                     }
                     WasmBridgeCmd::RemoteBreakProp { prop_id, velocity } => {
                         if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
-                            sim.session.hear_remote_prop_broken(prop_id, velocity);
+                            sim.session.hear_remote_prop_broken(prop_id, velocity, None);
                         } else {
                             // M3: defer broken_props received during async arena switch until new arena spawns
                             loader.pending_mp.broken_props.push((prop_id, velocity));

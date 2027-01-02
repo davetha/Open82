@@ -2489,9 +2489,15 @@ fn meets_target(
         .filter(|(_, v)| v.id != owner && v.is_active())
         .filter_map(|(i, v)| {
             let middle = v.position + v.rotation * v.spec.bbox_center;
-            let along = (middle - from).dot(delta) / delta.length_squared().max(1e-12);
-            let t = along.clamp(0., 1.);
-            let near = (from + delta * t).distance_squared(middle) < v.spec.view_radius.powi(2);
+            let reach = v.spec.view_radius.powi(2);
+            // 0x100eb6b7: a start inside the sphere counts at once, before any wall further on.
+            let t = if from.distance_squared(middle) <= reach {
+                0.
+            } else {
+                let along = (middle - from).dot(delta) / delta.length_squared().max(1e-12);
+                along.clamp(0., 1.)
+            };
+            let near = (from + delta * t).distance_squared(middle) <= reach;
             near.then_some((t, i))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))?;

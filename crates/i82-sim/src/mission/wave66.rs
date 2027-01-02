@@ -479,6 +479,7 @@ fn wave66_irregular_prop_blast_and_late_join() {
             sound: String::new(),
             broken: false,
             impact_velocity: Vec3::ZERO,
+            rammed: false,
         });
     }
     let mut join = parked_session();

@@ -5799,6 +5799,7 @@ fn wave109_structures() {
         sound: String::new(),
         broken: false,
         impact_velocity: Vec3::ZERO,
+        rammed: false,
     });
     w.gates.push(GateInstance {
         prop_id: 2,
@@ -6923,6 +6924,17 @@ fn wave114_nearest_enemy() {
     check(&mut sim, 3);
     sim.vehicles[0].team = 0;
     check(&mut sim, -1);
+    // Somebody on foot asks with the team they were placed with.
+    let guard = crate::pedestrian::PedestrianState {
+        position: sim.vehicles[0].position,
+        driver_team: Some(1),
+        ..Default::default()
+    };
+    let rt = sim.mission_runtime.as_mut().unwrap();
+    rt.script.objects.push("pedC1".into());
+    let id = rt.script.objects.len() as i32 - 1;
+    rt.pedestrians.insert(id, guard);
+    assert_eq!(query(&mut sim, "nearestEnemy", id), 3);
     println!("MISSION w114 nearest {ids:?}");
 }
 
@@ -7434,6 +7446,7 @@ fn wave120_glass(id: u32, center: Vec3) -> crate::world::BreakableProp {
         sound: String::new(),
         broken: false,
         impact_velocity: Vec3::ZERO,
+        rammed: false,
     }
 }
 

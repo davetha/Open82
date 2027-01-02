@@ -280,7 +280,7 @@ fn setup_shell_system(
 
     // The original looked for this file to hand out endless trip money (shell 0x1001bdc0).
     if let Some(dir) = &state.game_dir {
-        state.credit_line = dir.join("zz_creditline.cfg").exists();
+        state.credit_file = dir.join("zz_creditline.cfg").exists();
     }
     let mut has_explicit_variant = false;
     if let Some(saved) = ShellPersistedSettings::load(state.game_dir.as_ref()) {
@@ -311,7 +311,7 @@ fn setup_shell_system(
         state.subtitles_enabled = saved.subtitles_enabled;
         state.bot_thoughts = saved.bot_thoughts;
         state.night_shine = saved.night_shine;
-        state.credit_line |= saved.credit_line;
+        state.credit_line = saved.credit_line;
         state.bail_out_dive = saved.bail_out_dive;
         state.chase_distance = saved.chase_distance.clamp(0.6, 4.0);
         state.particle_detail = saved.particle_detail.clamp(0.25, 1.0);
@@ -3010,7 +3010,8 @@ fn shell_button_system(
                 }
             }
             ShellAction::LostToggleCredit => {
-                shell.credit_line = !shell.credit_line;
+                shell.credit_line = !shell.has_credit();
+                shell.credit_file = false;
                 shell.dirty = true;
             }
             ShellAction::LostToggleNightShine => {
@@ -4753,7 +4754,8 @@ fn handle_ws_packet(
                 net.pending_broken_props.push(prop_id);
             } else if let Some(sim) = active_sim {
                 let vel = json_vec3(v.get("velocity"));
-                sim.session.hear_remote_prop_broken(prop_id, vel);
+                let ram = v.get("ram").and_then(|x| x.as_f64()).map(|x| x as f32);
+                sim.session.hear_remote_prop_broken(prop_id, vel, ram);
             }
         }
         "props_hurt" => {

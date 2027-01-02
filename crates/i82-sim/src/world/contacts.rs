@@ -225,16 +225,9 @@ impl SimWorld {
                     / (car.spec.mass_kg.recip() + arm.cross(normal).dot(dw));
                 let hit = normal * (j * super::RAM_MASS_KG / car.spec.mass_kg);
                 let window = prop.is_window;
-                if self.break_prop(index, hit, events).is_some()
-                    && !window
-                    && let Some(crate::SimEvent::PropBroken {
-                        loudness, rammed, ..
-                    }) = events.last_mut()
-                {
-                    // 0x1022f428, in 127ths
-                    *loudness = (j.abs() / 250.).min(127.) / 127.;
-                    *rammed = true;
-                }
+                // 0x1022f428, in 127ths
+                let loud = (j.abs() / 250.).min(127.) / 127.;
+                self.ram_prop(index, hit, (!window).then_some(loud), events);
                 break;
             }
         }

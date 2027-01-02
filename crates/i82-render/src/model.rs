@@ -5435,8 +5435,8 @@ pub fn spawn_cut_motorcycle(
     let lamps = LampArt::new(meshes);
     for (kind, pos, facing) in [
         (LampKind::Headlight, Vec3::new(0.0, 1.22, 1.38), Vec3::Z),
-        (LampKind::Tail, Vec3::new(0.0, 0.96, -0.92), Vec3::NEG_Z),
-        (LampKind::Brake, Vec3::new(0.0, 0.96, -0.92), Vec3::NEG_Z),
+        (LampKind::Tail, Vec3::new(0.0, 0.72, -0.62), Vec3::NEG_Z),
+        (LampKind::Brake, Vec3::new(0.0, 0.72, -0.62), Vec3::NEG_Z),
     ] {
         lamps.spawn(
             commands, bike_root, kind, pos, facing, vfs, textures, materials, images,

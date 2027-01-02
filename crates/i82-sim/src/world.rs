@@ -237,6 +237,8 @@ pub struct BreakableProp {
     pub sound: String,
     pub broken: bool,
     pub impact_velocity: Vec3,
+    /// A car knocked it over, so it flies off whole.
+    pub rammed: bool,
 }
 
 impl BreakableProp {
@@ -1518,6 +1520,7 @@ impl SimWorld {
                     .unwrap_or_else(|| "bcactusx.wav".to_string()),
                     broken: false,
                     impact_velocity: Vec3::ZERO,
+                    rammed: false,
                 });
                 continue;
             }
@@ -1687,6 +1690,7 @@ impl SimWorld {
                             .unwrap_or_else(|| "cardeath.wav".to_string()),
                         broken: false,
                         impact_velocity: Vec3::ZERO,
+                        rammed: false,
                     });
                 }
                 if has_moving_gate_anim {
@@ -1747,6 +1751,7 @@ impl SimWorld {
                         .unwrap_or_else(|| "cardeath.wav".to_string()),
                     broken: false,
                     impact_velocity: Vec3::ZERO,
+                    rammed: false,
                 });
             }
 
@@ -3339,6 +3344,33 @@ impl SimWorld {
             .iter()
             .chain(self.breakable_boxes.values().flatten())
             .chain(self.bunker_colliders.values())
+    }
+
+    /// Breaks an object and remembers how loud a car hit it, if it was a car.
+    pub(crate) fn ram_prop(
+        &mut self,
+        index: usize,
+        velocity: Vec3,
+        ram: Option<f32>,
+        events: &mut Vec<crate::SimEvent>,
+    ) -> bool {
+        let start = events.len();
+        if self.break_prop(index, velocity, events).is_none() {
+            return false;
+        }
+        if let Some(loud) = ram {
+            self.breakables[index].rammed = true;
+            for event in &mut events[start..] {
+                if let crate::SimEvent::PropBroken {
+                    loudness, rammed, ..
+                } = event
+                {
+                    *loudness = loud;
+                    *rammed = true;
+                }
+            }
+        }
+        true
     }
 
     // Keep the placement in its original slot: script handles use its index

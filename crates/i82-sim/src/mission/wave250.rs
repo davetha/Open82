@@ -1025,3 +1025,55 @@ fn wave347_a_wreck_comes_to_rest() {
     assert!(sim.vehicles[1].destroyed);
     assert!(sim.vehicles[1].position.distance(start) < 0.01);
 }
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave350_a_walking_bot_outlives_its_host_and_changes_sides_whole() {
+    const BOT: u32 = crate::FIRST_BOT_ID;
+    let game = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+    let vfs = i82_vfs::LocalDirProvider::open(game).unwrap();
+    let mut guest = load(GameMode::KillFest);
+    guest.set_local_peer_id(Some(102));
+    guest.set_mp_ai_config(1, 1, false, &vfs);
+    let at = guest.vehicles[0].position + Vec3::X * 25.;
+    let feet = (at + Vec3::Z * 4.).with_y(guest.world.sample_ground(at + Vec3::Z * 4.).height);
+    guest.upsert_remote_peer_state(
+        BOT,
+        "Bot".into(),
+        1,
+        "litstock.vdf".into(),
+        None,
+        at.with_y(guest.world.sample_ground(at).height + 1.),
+        Quat::from_rotation_z(std::f32::consts::PI),
+        Vec3::ZERO,
+        false,
+        true,
+        feet,
+        0.5,
+        Vec3::ZERO,
+        true,
+    );
+    guest.set_mp_ai_config(1, 1, true, &vfs);
+    for _ in 0..3 {
+        guest.step(FIXED_DT, &PlayerCommand::default());
+    }
+    let walker = guest.mp_bot_poses()[0].walker.clone().expect("on foot");
+    assert!(Vec3::from(walker.pos).distance(feet) < 1.);
+    assert_eq!(
+        (guest.bots_on_foot.len(), guest.remote_pedestrians.len()),
+        (1, 1)
+    );
+
+    // Two Blue and a Blue bot: on foot or not, the player counts, and the walker goes along.
+    guest.mode_runtime.team_count = 2;
+    join(&mut guest, 7, "Friend");
+    for v in &mut guest.vehicles {
+        v.team = 1;
+    }
+    guest.bots_on_foot[0].ped.driver_team = Some(1);
+    guest.exit_to_pedestrian(true);
+    guest.set_local_team(1);
+    let bot = guest.vehicles.iter().find(|v| v.id == BOT).unwrap();
+    assert_eq!(bot.team, 2);
+    assert_eq!(guest.bots_on_foot[0].ped.driver_team, Some(2));
+}

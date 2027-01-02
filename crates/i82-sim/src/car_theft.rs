@@ -387,6 +387,7 @@ mod tests {
             ben.step(FIXED_DT, &fire);
         }
         assert_eq!(ben.car_load(id).unwrap().guns, shots.guns);
+        assert!(!ben.usable_on_foot(crate::FIRST_BOT_ID, &ben.vehicles[0]));
         assert!(!ben.answer_car_request(ANN, id, None));
         let left_behind = ben.vehicles.iter().find(|v| v.id == ANN).unwrap().position;
         ben.car_answered(ANN, id, true, None);

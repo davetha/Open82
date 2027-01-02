@@ -207,7 +207,7 @@ impl ShellState {
     pub fn close_trip_garage(&mut self, catalog: &ShellCatalogRes, buy: bool) {
         let cash = self.trip_balance(catalog);
         if buy && let Some(cash) = cash {
-            if !self.credit_line {
+            if !self.has_credit() {
                 self.trip_cash = cash.max(0) as u32;
             }
             let (vdf, text) = self.current_loadout(catalog);
@@ -244,10 +244,14 @@ impl ShellState {
             .cost
     }
 
+    pub fn has_credit(&self) -> bool {
+        self.credit_line || self.credit_file
+    }
+
     /// Cash left once this car is paid for: removed parts are refunded in full (shell 0x1001ef10).
     pub fn trip_balance(&self, catalog: &ShellCatalogRes) -> Option<i64> {
         let trip = self.trip_garage.as_ref()?;
-        if self.credit_line {
+        if self.has_credit() {
             return Some(CREDIT_LINE);
         }
         Some(

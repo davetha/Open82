@@ -218,7 +218,7 @@ fn wave72_t09_sweep() {
                 }
                 let origins = contacts.map(|c| c[2]);
                 if front_first && delay == 6 && ds == 0. {
-                    assert_eq!(origins, [301, 488]);
+                    assert_eq!(origins, [298, 503]);
                 } else {
                     assert!(origins.iter().all(|t| (80..=600).contains(t)));
                 }

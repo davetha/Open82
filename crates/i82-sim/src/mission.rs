@@ -3593,6 +3593,8 @@ impl MissionRuntime {
                                 .filter(|n| n.eq_ignore_ascii_case("USER"))
                                 .and(self.user_team)
                         })
+                        .or_else(|| self.pedestrians.get(&source)?.driver_team)
+                        .or_else(|| Some(self.artillery.get(&source)?.shooter.team))
                         .unwrap_or_default();
                     // Story nearestEnemy (0x10009d10..0x10009ed3).
                     // The initial best squared distance is 250000, and
