@@ -1,5 +1,5 @@
 // Bumping this makes browsers that cached an older build fetch the new one.
-import init, * as wasm from "./pkg/i82_client.js?v=320";
+import init, * as wasm from "./pkg/i82_client.js?v=321";
 
 const canvas = document.getElementById("i82-canvas");
 const splash = document.getElementById("boot-splash");
@@ -636,7 +636,7 @@ function syncMusicTrack(trackNum, pausedOrMuted, musicVol = 0.35) {
     webAudio.musicEl = webAudio.musicPlayer;
     webAudio.musicEl.loop = true;
     webAudio.musicEl.onerror = () => {
-      if (!isLocal && webAudio.buffers.size === 0) {
+      if (!isLocal && (webAudio.buffers.size === 0 || wasm.is_shell_menu_open?.())) {
         showAudioNotice(
           webAudio.localFolderMounted
             ? `Audio unavailable: music Track${num}.ogg was not found in the selected folder or asset server.`
@@ -1500,7 +1500,7 @@ async function main() {
     // Yield one animation frame so the GPU probe + wasm_init breadcrumb paints before WASM compiles.
     await new Promise((resolve) => requestAnimationFrame(resolve));
     const wasmExports = await init({
-      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=320", import.meta.url)),
+      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=321", import.meta.url)),
     });
     window.__open82WasmExports = wasmExports;
     dbgLog("wasm_ready");
