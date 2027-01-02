@@ -629,9 +629,13 @@ pub(crate) fn retail_reflection_environments(
         } else {
             None
         };
+    let night_env_map = crate::night::is_night(&msa.world)
+        .then(|| build_retail_reflection_env_map("nghtenv1.bmp", vfs, images, surface_intensity))
+        .flatten();
     Some(crate::RetailReflectionEnvironmentMap {
         surface_env_map,
         underground_env_map,
+        night_env_map,
     })
 }
 
@@ -1210,6 +1214,7 @@ mod tests {
                 expect_ug,
                 "{arena} underground reflection map presence mismatch"
             );
+            assert_eq!(refl.night_env_map.is_some(), arena == "m05.msa", "{arena}");
         }
     }
 

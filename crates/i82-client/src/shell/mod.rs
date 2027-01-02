@@ -298,6 +298,7 @@ fn setup_shell_system(
         state.profanity_vo = saved.profanity_vo;
         state.subtitles_enabled = saved.subtitles_enabled;
         state.bot_thoughts = saved.bot_thoughts;
+        state.night_shine = saved.night_shine;
         state.credit_line |= saved.credit_line;
         state.pad_map = PadMap::from_saved(&saved.pad_map);
         state.bail_out_dive = saved.bail_out_dive;
@@ -477,6 +478,7 @@ fn persist_shell_settings(
         profanity_vo: shell.profanity_vo,
         subtitles_enabled: shell.subtitles_enabled,
         bot_thoughts: shell.bot_thoughts,
+        night_shine: shell.night_shine,
         credit_line: shell.credit_line,
         pad_map: shell.pad_map.buttons().to_vec(),
         bail_out_dive: shell.bail_out_dive,
@@ -2786,6 +2788,10 @@ fn shell_button_system(
             }
             ShellAction::LostToggleCredit => {
                 shell.credit_line = !shell.credit_line;
+                shell.dirty = true;
+            }
+            ShellAction::LostToggleNightShine => {
+                shell.night_shine = !shell.night_shine;
                 shell.dirty = true;
             }
             ShellAction::LostToggleThoughts => {

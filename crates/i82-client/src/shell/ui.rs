@@ -284,6 +284,7 @@ pub enum ShellAction {
     RepaintExport,
     LostToggleMaster,
     LostToggleThoughts,
+    LostToggleNightShine,
     LostToggleCredit,
     LostLaunchVehicle(&'static str),
     LostLaunchOrphanVault,
@@ -5271,6 +5272,14 @@ fn render_lost_features_screen(
         "Bot Thoughts (the developers' bot states, shown next to each name)",
         on_off(shell.bot_thoughts),
         ShellAction::LostToggleThoughts,
+        chrome,
+    );
+    spawn_push_btn(
+        commands,
+        parent,
+        "Night Shine (an unused 1999 reflection of stars and neon on car paint, for Classic graphics with Car Shine at night)",
+        on_off(shell.night_shine),
+        ShellAction::LostToggleNightShine,
         chrome,
     );
     spawn_push_btn(

@@ -180,6 +180,8 @@ pub struct ArenaSkyEnvironmentMap {
 pub struct RetailReflectionEnvironmentMap {
     pub surface_env_map: EnvironmentMapLight,
     pub underground_env_map: Option<EnvironmentMapLight>,
+    /// Lost Feature: `nghtenv1.bmp` is on the disc, but no 1999 map names it.
+    pub night_env_map: Option<EnvironmentMapLight>,
 }
 
 #[derive(Debug, Clone, Default, Resource, Serialize)]

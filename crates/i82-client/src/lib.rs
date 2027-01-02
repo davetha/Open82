@@ -2889,6 +2889,11 @@ pub fn synthesize_m07a_overlay_from_m07(
             patched.push_str(
                 "Mission_Description: \"Lost Terrain: Construction Site Alt (m07a.mrm) + Orphan Vault\"\r\n",
             );
+        } else if low.starts_with("sky_texture:") {
+            // The cut storm sky of mission 7.
+            patched.push_str("\tSky_Texture:\tht07sk00.bmp\r\n");
+        } else if low.starts_with("horizon_texture:") {
+            patched.push_str("\tHorizon_Texture:\tht07sl00.tga\r\n");
         } else {
             patched.push_str(line);
             patched.push_str("\r\n");
@@ -9601,12 +9606,16 @@ pub fn sync_bunker_visuals_system(
         let Some(&([yaw, pitch], false)) = state_map.get(&bv.prop_id) else {
             continue;
         };
-        tf.rotation = match part {
+        let rotation = match part {
             BunkerTurret::Turntable => {
                 bv.initial_transform.rotation.inverse() * Quat::from_rotation_y(yaw)
             }
             BunkerTurret::Arms => Quat::from_rotation_x(-pitch),
         };
+        // A write marks the gun as moved, which costs time every frame.
+        if tf.rotation != rotation {
+            tf.rotation = rotation;
+        }
     }
     for (entity, bv) in &bunker_q {
         let Some(&(_, is_dead)) = state_map.get(&bv.prop_id) else {
@@ -9926,7 +9935,10 @@ pub fn sync_breakable_props_system(
             .iter()
             .find(|g| g.prop_id == gp.prop_id)
         {
-            tf.translation.y = gp.base_y + gate.open_progress * gp.lift_height;
+            let y = gp.base_y + gate.open_progress * gp.lift_height;
+            if tf.translation.y != y {
+                tf.translation.y = y;
+            }
         }
     }
     for (ga, anim, mut tf) in &mut gate_anim_q {
@@ -9939,9 +9951,7 @@ pub fn sync_breakable_props_system(
             && let Some(clip) = anim.clips.first()
         {
             let target = sample_sbx_clip_clamped(clip, gate.open_progress, anim.base_transform);
-            tf.translation = target.translation;
-            tf.rotation = target.rotation;
-            tf.scale = target.scale;
+            tf.set_if_neq(target);
         }
     }
     for (mut sa, anim, mut tf) in &mut switch_anim_q {
@@ -9960,9 +9970,7 @@ pub fn sync_breakable_props_system(
                 dt,
             );
             let target = sample_sbx_clip_clamped(clip, sa.progress, anim.base_transform);
-            tf.translation = target.translation;
-            tf.rotation = target.rotation;
-            tf.scale = target.scale;
+            tf.set_if_neq(target);
         }
     }
     let breakables = &sim_res.session.world.breakables;
@@ -12947,6 +12955,7 @@ fn sync_enhanced_camera_fx_system(
     sky_ibl: Option<Res<ArenaSkyEnvironmentMap>>,
     retail_refl: Option<Res<RetailReflectionEnvironmentMap>>,
     underground: Option<Res<i82_render::sky::UndergroundLightingConfig>>,
+    shell: Option<Res<crate::shell::state::ShellState>>,
     cam_q: Query<
         (
             Entity,
@@ -13034,7 +13043,9 @@ fn sync_enhanced_camera_fx_system(
                         .as_ref()
                         .unwrap_or(&refl.surface_env_map)
                 } else {
-                    &refl.surface_env_map
+                    (refl.night_env_map.as_ref())
+                        .filter(|_| shell.as_deref().is_some_and(|s| s.night_shine))
+                        .unwrap_or(&refl.surface_env_map)
                 };
                 let needs_update = existing_ibl
                     .is_none_or(|cur| cur.specular_map != desired.specular_map)

@@ -780,6 +780,8 @@ pub struct ShellState {
     pub subtitles_enabled: bool,
     /// Lost Feature: shows each bot's plan next to its name.
     pub bot_thoughts: bool,
+    /// Lost Feature: the unused night reflection on car paint.
+    pub night_shine: bool,
     /// Lost Feature: the developers' endless trip money.
     pub credit_line: bool,
     pub poetry_idx: usize,
@@ -928,6 +930,7 @@ impl ShellState {
             profanity_vo: false,
             subtitles_enabled: true,
             bot_thoughts: false,
+            night_shine: false,
             credit_line: false,
             poetry_idx: 0,
             bail_out_dive: false,
@@ -1385,6 +1388,9 @@ pub struct ShellPersistedSettings {
     /// Lost Feature: shows each bot's plan next to its name.
     #[serde(deserialize_with = "deserialize_or_default")]
     pub bot_thoughts: bool,
+    /// Lost Feature: the unused night reflection on car paint.
+    #[serde(deserialize_with = "deserialize_or_default")]
+    pub night_shine: bool,
     /// Lost Feature: the developers' endless trip money.
     #[serde(deserialize_with = "deserialize_or_default")]
     pub credit_line: bool,
@@ -1449,6 +1455,7 @@ impl Default for ShellPersistedSettings {
             profanity_vo: false,
             subtitles_enabled: true,
             bot_thoughts: false,
+            night_shine: false,
             credit_line: false,
             pad_map: Vec::new(),
             bail_out_dive: false,
