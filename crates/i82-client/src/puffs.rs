@@ -90,6 +90,9 @@ const STEEL_STREAK: f32 = 0.07;
 pub const CAR_FLAME_FRAMES: usize = 8;
 /// Mesh slot of the rocket ribbon, after one slot per puff kind.
 const RIBBON: usize = KINDS;
+/// Mesh slot of every puff on the shared sheet.
+pub const SHARED: usize = KINDS + 1;
+pub const SLOTS: usize = KINDS + 2;
 /// Marks trail entries that belong to a flare's slot instead of a projectile.
 const FLARE_ID: u64 = 1 << 63;
 const MAX_PUFFS: usize = 6000;
@@ -524,13 +527,93 @@ pub fn tint(slot: usize) -> Color {
     }
 }
 
-/// Flames go over their own smoke.
-pub fn depth_bias(slot: usize) -> f32 {
-    if slot == PuffKind::Fire as usize || slot == PuffKind::CarFlame as usize {
-        1.0
-    } else {
-        0.0
+/// Where each kind's picture lies on the shared sheet: left, top, width and height.
+pub type PuffRects = [Option<[f32; 4]>; KINDS];
+
+/// Columns of the shared sheet. A car's flames fill a row of it.
+const SHEET_COLUMNS: u32 = CAR_FLAME_FRAMES as u32;
+
+/// Puts the pictures of all puffs that cover each other on one sheet, so one mesh can draw them
+/// far to near: smoke in front of a flame hides it (0x1017a0d5). Kinds without a picture here
+/// keep a mesh of their own.
+pub fn shared_sheet(pictures: &[Option<&Image>; KINDS]) -> Option<(Image, PuffRects)> {
+    let mut rects = [None; KINDS];
+    let plain =
+        |p: &&Image| p.texture_descriptor.format.pixel_size().ok() == Some(4) && p.data.is_some();
+    let used: Vec<(usize, &Image)> = (0..KINDS)
+        .filter_map(|k| Some((k, pictures[k].filter(plain)?)))
+        .collect();
+    let widest = used
+        .iter()
+        .filter(|(k, _)| *k != PuffKind::CarFlame as usize)
+        .map(|(_, p)| p.width().max(p.height()))
+        .max()?;
+    let cell = widest.next_power_of_two().clamp(32, 256);
+    let mut next = 0;
+    let places: Vec<(usize, &Image, u32, u32)> = used
+        .into_iter()
+        .map(|(kind, picture)| {
+            let wide = if kind == PuffKind::CarFlame as usize {
+                SHEET_COLUMNS
+            } else {
+                1
+            };
+            if next % SHEET_COLUMNS + wide > SHEET_COLUMNS {
+                next = next.next_multiple_of(SHEET_COLUMNS);
+            }
+            let at = next;
+            next += wide;
+            (kind, picture, at, wide)
+        })
+        .collect();
+    let (w, h) = (SHEET_COLUMNS * cell, next.div_ceil(SHEET_COLUMNS) * cell);
+    let mut data = vec![0u8; (w * h * 4) as usize];
+    for (kind, picture, at, wide) in places {
+        let (left, top) = (at % SHEET_COLUMNS * cell, at / SHEET_COLUMNS * cell);
+        let source = picture.data.as_ref()?;
+        let (pw, ph) = (picture.width() as usize, picture.height() as usize);
+        for y in 0..cell {
+            for x in 0..wide * cell {
+                let u = (x as f32 + 0.5) / (wide * cell) as f32 * pw as f32 - 0.5;
+                let v = (y as f32 + 0.5) / cell as f32 * ph as f32 - 0.5;
+                let to = (((top + y) * w + left + x) * 4) as usize;
+                data[to..to + 4].copy_from_slice(&texel(source, pw, ph, u, v));
+            }
+        }
+        rects[kind] = Some([
+            left as f32 / w as f32,
+            top as f32 / h as f32,
+            (wide * cell) as f32 / w as f32,
+            cell as f32 / h as f32,
+        ]);
     }
+    Some((
+        i82_render::texture::short_mips(w, h, data, SHEET_MIPS),
+        rects,
+    ))
+}
+
+/// Smaller copies of the sheet. More would mix neighbouring pictures.
+const SHEET_MIPS: u32 = 3;
+/// Share of a picture left out at each edge, so its neighbour does not show.
+const SHEET_EDGE: f32 = 1.0 / 64.0;
+
+fn texel(data: &[u8], w: usize, h: usize, u: f32, v: f32) -> [u8; 4] {
+    let at = |x: f32, y: f32| {
+        let x = (x.max(0.0) as usize).min(w - 1);
+        let y = (y.max(0.0) as usize).min(h - 1);
+        let i = (y * w + x) * 4;
+        [data[i], data[i + 1], data[i + 2], data[i + 3]].map(f32::from)
+    };
+    let (x, y) = (u.floor(), v.floor());
+    let (fx, fy) = (u - x, v - y);
+    let (a, b) = (at(x, y), at(x + 1.0, y));
+    let (c, d) = (at(x, y + 1.0), at(x + 1.0, y + 1.0));
+    std::array::from_fn(|i| {
+        let top = a[i] + (b[i] - a[i]) * fx;
+        let low = c[i] + (d[i] - c[i]) * fx;
+        (top + (low - top) * fy).round() as u8
+    })
 }
 
 /// The original blends in plain 8-bit colours, where the bright, nearly clear edge of the fire
@@ -1085,13 +1168,25 @@ impl ShotPuffs {
         self.ribbons.retain(|_, r| r.step(dt));
     }
 
-    fn batches(&self, eye: Vec3, right: Vec3, up: Vec3, detail: f32) -> [Batch; KINDS + 1] {
+    /// The list itself stays in order of age, or a full pool would give up the farthest puff.
+    fn batches(
+        &self,
+        eye: Vec3,
+        right: Vec3,
+        up: Vec3,
+        detail: f32,
+        rects: &PuffRects,
+    ) -> [Batch; SLOTS] {
         let ahead = up.cross(right);
-        let mut out: [Batch; KINDS + 1] = std::array::from_fn(|_| Batch::default());
-        for p in &self.puffs {
-            if !in_reach(p, ahead.dot(p.pos - eye), detail) {
-                continue;
-            }
+        let mut out: [Batch; SLOTS] = std::array::from_fn(|_| Batch::default());
+        let mut seen: Vec<(f32, &Puff)> = self
+            .puffs
+            .iter()
+            .map(|p| (ahead.dot(p.pos - eye), p))
+            .filter(|&(depth, p)| in_reach(p, depth, detail))
+            .collect();
+        seen.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, p) in seen {
             let half = p.size() * 0.5;
             if p.kind == PuffKind::Steel {
                 // 0x101961ee: the streak lies along its own way and turns its flat side to us.
@@ -1138,8 +1233,27 @@ impl ShotPuffs {
             } else {
                 (0.0, 1.0)
             };
+            let corners = [p.pos - x - y, p.pos + x - y, p.pos + x + y, p.pos - x + y];
+            if let Some([left, top, wide, high]) = rects[p.kind as usize] {
+                let edge = if p.kind == PuffKind::CarFlame {
+                    0.0
+                } else {
+                    SHEET_EDGE
+                };
+                let across = |u: f32| left + wide * (edge + u * (1.0 - 2.0 * edge));
+                let (v0, v1) = (top + high * SHEET_EDGE, top + high * (1.0 - SHEET_EDGE));
+                let (u0, u1) = (across(u0), across(u1));
+                let tint = tint(p.kind as usize).to_linear().to_f32_array();
+                let color = std::array::from_fn(|i| color[i] * tint[i]);
+                out[SHARED].quad(
+                    corners,
+                    [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
+                    [color; 4],
+                );
+                continue;
+            }
             out[p.kind as usize].quad(
-                [p.pos - x - y, p.pos + x - y, p.pos + x + y, p.pos - x + y],
+                corners,
                 [[u0, 1.0], [u1, 1.0], [u1, 0.0], [u0, 0.0]],
                 [color; 4],
             );
@@ -1246,18 +1360,12 @@ pub fn shot_puffs_system(
         })
         .collect();
     state.burn_cars(&sim.session, &bodies, time.delta_secs().min(0.1));
-    // The fire picture has a dark heart, so nearer puffs must cover farther ones.
-    let eye = cam.translation();
-    state.puffs.sort_unstable_by(|a, b| {
-        b.pos
-            .distance_squared(eye)
-            .total_cmp(&a.pos.distance_squared(eye))
-    });
     let batches = state.batches(
         cam.translation(),
         cam.right().into(),
         cam.up().into(),
         sim.session.world.particle_detail.clamp(0.0, 1.0),
+        &vfx.puff_rects,
     );
     for (batch, (mesh, entity)) in batches.into_iter().zip(&state.slots) {
         let Ok(mut visible) = shown.get_mut(*entity) else {
@@ -1355,6 +1463,42 @@ mod tests {
         assert_eq!([2.0, 5.0, 7.0, 20.0].map(|d| seen(d, 1.0)), [2, 4, 6, 8]);
         assert_eq!([60.0, 100.0, 200.0].map(|d| seen(d, 1.0)), [6, 4, 2]);
         assert_eq!(seen(40.0, 0.0), 6);
+    }
+
+    #[test]
+    fn smoke_covers_the_flame_behind_it_and_age_order_stays() {
+        let picture =
+            |w: u32| i82_render::texture::short_mips(w, 32, vec![200; (w * 32 * 4) as usize], 1);
+        let (soot, flame, strip) = (picture(32), picture(64), picture(256));
+        let mut pictures = [None; KINDS];
+        pictures[PuffKind::Soot as usize] = Some(&soot);
+        pictures[PuffKind::Fire as usize] = Some(&flame);
+        pictures[PuffKind::CarFlame as usize] = Some(&strip);
+        let (sheet, rects) = shared_sheet(&pictures).unwrap();
+        assert_eq!((sheet.width(), sheet.height()), (512, 128));
+        assert_eq!(
+            sheet.data.unwrap().len(),
+            (512 * 128 + 256 * 64 + 128 * 32) * 4
+        );
+        assert_eq!(
+            rects[PuffKind::CarFlame as usize],
+            Some([0.0, 0.5, 1.0, 0.5])
+        );
+
+        let mut puffs = ShotPuffs::default();
+        for (kind, z) in [
+            (PuffKind::Soot, 9.0),
+            (PuffKind::Soot, 30.0),
+            (PuffKind::Fire, 15.0),
+        ] {
+            puffs.add(kind, Vec3::Z * z, Vec3::ZERO);
+            puffs.puffs.last_mut().unwrap().class = 0;
+        }
+        let out = puffs.batches(Vec3::ZERO, Vec3::NEG_X, Vec3::Y, 1.0, &rects);
+        let depths: Vec<f32> = out[SHARED].pos.iter().step_by(4).map(|p| p[2]).collect();
+        assert_eq!(depths, [30.0, 15.0, 9.0]);
+        assert!(out[..SHARED].iter().all(Batch::is_empty));
+        assert_eq!(puffs.puffs[0].pos.z, 9.0);
     }
 
     #[test]

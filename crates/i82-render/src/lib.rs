@@ -748,6 +748,16 @@ pub fn effective_fog_range(
     }
 }
 
+/// Classic fog is flat, so at the sides of a wide picture things show from further away than the
+/// fog's end: how much further.
+pub(crate) fn side_reach(cfg: &I82RenderConfig) -> f32 {
+    if cfg.enhanced_lighting || cfg.hardware_raytracing {
+        1.0
+    } else {
+        1.5
+    }
+}
+
 /// Culling distance of a mesh that disappears with the fog, kept so a live fog change can redo it.
 #[derive(Component, Clone, Copy, Debug)]
 pub struct FogCulled {

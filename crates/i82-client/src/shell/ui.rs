@@ -5505,7 +5505,7 @@ const PAINT_HELP: [&str; 5] = [
 ];
 
 /// Menu pictures on the disc that no screen of the game shows.
-pub const LOST_ART: [(&str, &str); 18] = [
+pub const LOST_ART: [(&str, &str); 20] = [
     ("svcpcr01.rim", "A garage snapshot of a dark car"),
     ("wonplten.rim", "Plate for WON.net, the online service"),
     ("wonpltde.rim", "The same plate in German"),
@@ -5522,8 +5522,10 @@ pub const LOST_ART: [(&str, &str); 18] = [
     ("sokeysbg.rim", "Options: keys"),
     ("sopgrwn1.rim", "Options: graphics, with a preview"),
     ("sgvcrp02.rim", "Garage: paint shop"),
-    ("logo2.rim", "A glowing badge"),
-    ("logo3.rim", "And another"),
+    ("logo2.rim", "A plain 2, standing in for a badge"),
+    ("logo3.rim", "And a plain 3"),
+    ("cftint03.rim", "Garage: three places inside a car"),
+    ("cftint04.rim", "Garage: four places inside a car"),
 ];
 
 fn render_lost_art(
@@ -5595,6 +5597,8 @@ fn render_lost_art(
             ChildOf(panel),
             Node {
                 height: Val::Px(260.0),
+                // On a lying phone the buttons and the picture fit together.
+                max_height: Val::Vh(36.0),
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
                 ..default()

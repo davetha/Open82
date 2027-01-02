@@ -696,6 +696,22 @@ fn downsample(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, h: usize, srgb: bo
     }
 }
 
+/// A picture with only its first `levels` sizes, for sheets whose neighbours must not mix.
+pub fn short_mips(width: u32, height: u32, rgba: Vec<u8>, levels: u32) -> Image {
+    let format = TextureFormat::Rgba8UnormSrgb;
+    let sampler = ImageSampler::linear();
+    let mut image = build_mipmapped_rgba8_image(width, height, rgba, format, sampler);
+    let levels = levels.min(image.texture_descriptor.mip_level_count);
+    image.texture_descriptor.mip_level_count = levels;
+    let size: u32 = (0..levels)
+        .map(|l| (width >> l).max(1) * (height >> l).max(1) * 4)
+        .sum();
+    if let Some(data) = image.data.as_mut() {
+        data.truncate(size as usize);
+    }
+    image
+}
+
 pub(crate) fn build_mipmapped_rgba8_image(
     width: u32,
     height: u32,

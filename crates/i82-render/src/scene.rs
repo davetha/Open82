@@ -504,7 +504,7 @@ pub fn spawn_arena(
     };
 
     let (_, fog_max, clip_plane) = crate::effective_fog_range(&msa.world, cfg);
-    let prop_vis_max = fog_max.max(clip_plane) * cfg.realism.reach();
+    let prop_vis_max = fog_max.max(clip_plane) * cfg.realism.reach() * crate::side_reach(cfg);
     let breakable_vis_end = if cfg!(target_arch = "wasm32") {
         prop_vis_max.min(380.0)
     } else {
@@ -1712,7 +1712,9 @@ mod tests {
             assert!(matches!(fog.falloff, FogFalloff::Linear { .. }));
             for (id, m) in world.resource::<Assets<StandardMaterial>>().iter() {
                 assert!(m.depth_map.is_none() && m.occlusion_texture.is_none());
-                assert!(!m.flip_normal_map_y && m.clearcoat == 0.0 && m.depth_bias == 0.0);
+                assert!(!m.flip_normal_map_y && m.clearcoat == 0.0);
+                // Only the ridgelines, which come before everything.
+                assert!(m.depth_bias == 0.0 || m.depth_bias <= -60_000.0);
                 assert!(
                     lamps.contains(&id) || m.base_color.to_linear().red <= 1.0,
                     "Classic colors stay in SDR"

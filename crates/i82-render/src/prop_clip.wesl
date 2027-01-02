@@ -27,7 +27,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         }
     }
 @if(DISTANCE_FOG) {
-    if edge.params.z == 0.0 && distance(in.world_position.xyz, view.world_position.xyz) > edge.params.x * fog.be.y {
+    // Along the view direction where the fog is measured that way (headlight.rs).
+    let at = in.world_position.xyz;
+    let depth = -(view.view_from_world * vec4<f32>(at, 1.0)).z;
+    let reach = select(distance(at, view.world_position.xyz), depth, fog.directional_light_exponent < 0.0);
+    if edge.params.z == 0.0 && reach > edge.params.x * fog.be.y {
         discard;
     }
 }

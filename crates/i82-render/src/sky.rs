@@ -18,6 +18,7 @@ use i82_formats::image_fmt::{DecodedImage, decode_texture_by_ext, decode_tga};
 use i82_formats::mrm::MrmTerrain;
 use i82_vfs::VfsProvider;
 
+use crate::headlight::{FLAT_FOG_MARK, RETAIL_FULL_AMBIENT, RETAIL_FULL_SUN, RETAIL_SUN_MARK};
 use crate::texture::{TextureCache, TextureRole};
 use crate::{I82RenderConfig, RenderResult, SkyFollowCamera};
 
@@ -83,13 +84,13 @@ impl UndergroundLightingConfig {
 
         let surface_ambient_color =
             Color::srgb_u8(light.color_rgb[0], light.color_rgb[1], light.color_rgb[2]);
-        // Retail NR1: in Classic 1999 mode (`Tonemapping::None`), match D3D fixed-function
-        // `albedo * (ambient + diffuse * N·L)` so m10 sand (source 175,143,109) renders around
-        // 136-154, 107-121, 85-96 instead of washed-out 206,183,150. Enhanced/RT keep HDR lux.
+        // Classic lights like the original: picture * (ambient + diffuse * (N·L)²), both limited
+        // to 0..1 (0x10117510). Old pictures of m10's sand (136-154 of 175) fit this as it is,
+        // without undoing the monitor curve.
         let surface_ambient_brightness = if hdr_mode {
             (light.ambient * 1600.0).clamp(220.0, 950.0)
         } else {
-            (light.ambient * 950.0).clamp(40.0, 950.0)
+            RETAIL_FULL_AMBIENT * light.ambient.clamp(0.04, 1.0)
         };
         // Strong light of one colour turns everything that colour in the HDR modes: on m12 a blue
         // car came out orange. Mix in some white there.
@@ -102,7 +103,7 @@ impl UndergroundLightingConfig {
         let surface_sun_illuminance = if hdr_mode {
             14_000.0 * light.diffuse.clamp(0.15, 1.5)
         } else {
-            2_670.0 * light.diffuse.clamp(0.10, 1.5)
+            RETAIL_FULL_SUN * light.diffuse.clamp(0.0, 1.0)
         };
         let surface_fog_color = surface_fog(msa, cfg);
         let (sf_min, sf_max, _) = crate::effective_fog_range(&msa.world, cfg);
@@ -117,13 +118,13 @@ impl UndergroundLightingConfig {
         let underground_ambient_brightness = if hdr_mode {
             (ug_light.ambient * 1600.0).clamp(110.0, 500.0)
         } else {
-            (ug_light.ambient * 950.0).clamp(10.0, 450.0)
+            RETAIL_FULL_AMBIENT * ug_light.ambient.clamp(0.01, 1.0)
         };
         let underground_sun_color = underground_ambient_color;
         let underground_sun_illuminance = if hdr_mode {
             14_000.0 * ug_light.diffuse.clamp(0.0, 1.5)
         } else {
-            2_670.0 * ug_light.diffuse.clamp(0.0, 1.5)
+            RETAIL_FULL_SUN * ug_light.diffuse.clamp(0.0, 1.0)
         };
         let underground_fog_color = Color::srgb_u8(
             ug_fog.color_rgba[0],
@@ -698,6 +699,8 @@ pub fn spawn_sky_and_lighting(
 /// Draw order for the haze layers. The horizon ring, haze shell and particles are all
 /// camera-centered transparents, so without a bias the shell would paint over explosions.
 const HORIZON_SORT_BIAS: f32 = -20_000.0;
+/// Before the blended ground of the Classic preset.
+const CLASSIC_HORIZON_SORT_BIAS: f32 = -60_000.0;
 const HAZE_SORT_BIAS: f32 = -10_000.0;
 
 /// The film curve swallows the dim glow of the painted night skies.
@@ -792,7 +795,7 @@ pub(crate) fn spawn_sky_with_fog(
         lighting.surface_sun_illuminance = sun.illuminance;
         commands.spawn((sun, sun_transform, ChildOf(parent)));
     } else if cfg.enhanced_lighting {
-        sun.shadow_maps_enabled = true;
+        sun.shadow_maps_enabled = msa.world.weather != WeatherKind::Thunderstorm;
         sun.shadow_depth_bias = 0.025;
         sun.shadow_normal_bias = 1.6;
         let (sun_scale, ambient_scale) = ENHANCED_LIGHT;
@@ -873,6 +876,7 @@ pub(crate) fn spawn_sky_with_fog(
             ));
         }
     } else {
+        sun.shadow_depth_bias = RETAIL_SUN_MARK;
         commands.spawn((sun, sun_transform, ChildOf(parent)));
     }
     commands.insert_resource(GlobalAmbientLight {
@@ -949,7 +953,10 @@ pub(crate) fn spawn_sky_with_fog(
             let f = &msa.world.fog;
             Color::srgb_u8(f.color_rgba[0], f.color_rgba[1], f.color_rgba[2])
         });
-        let hor_tint = if let Some(mist) = sample_horizon_mist_color(msa, vfs) {
+        let classic = !cfg.enhanced_lighting && !cfg.hardware_raytracing;
+        let hor_tint = if classic {
+            Color::WHITE
+        } else if let Some(mist) = sample_horizon_mist_color(msa, vfs) {
             let fl = active_fog.to_linear();
             let ml = mist.to_linear();
             let mix = 0.72f32;
@@ -976,10 +983,8 @@ pub(crate) fn spawn_sky_with_fog(
             unlit: true,
             fog_enabled: false,
             cull_mode: None,
-            // Retail DLL 0x100aad80 (R9): horizon panorama silhouettes use binary alpha-test
-            // (AlphaMode::Mask(0.5)) so distant mountains write depth cleanly behind transparent
-            // water, glass, and smoke without sort artifacts (Blend only under hardware RT).
-            alpha_mode: if cfg.hardware_raytracing {
+            // The original blends the soft ridgelines (0x10174dd0), before all else.
+            alpha_mode: if cfg.hardware_raytracing || (classic && has_alpha) {
                 AlphaMode::Blend
             } else if has_alpha {
                 AlphaMode::Mask(0.5)
@@ -988,6 +993,8 @@ pub(crate) fn spawn_sky_with_fog(
             },
             depth_bias: if cfg.realism.aerial_haze {
                 HORIZON_SORT_BIAS
+            } else if classic {
+                CLASSIC_HORIZON_SORT_BIAS
             } else {
                 0.0
             },
@@ -1031,6 +1038,11 @@ pub fn build_distance_fog(msa: &MsaLevel, cfg: &I82RenderConfig) -> DistanceFog 
     DistanceFog {
         color: surface_fog(msa, cfg).with_alpha(strength(msa.world.fog.intensity)),
         falloff: FogFalloff::Linear { start, end },
+        directional_light_exponent: if cfg.enhanced_lighting || cfg.hardware_raytracing {
+            DistanceFog::default().directional_light_exponent
+        } else {
+            FLAT_FOG_MARK
+        },
         ..default()
     }
 }
@@ -1282,7 +1294,7 @@ mod tests {
 
     #[test]
     #[cfg_attr(no_game_data, ignore = "needs the game files")]
-    fn wave147_horizon_silhouette_uses_alpha_mask_in_raster_mode() {
+    fn classic_ridgelines_blend_and_come_first() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
             return;
@@ -1311,12 +1323,17 @@ mod tests {
             .unwrap();
         }
         world.flush();
-        let has_masked_horizon = materials
-            .iter()
-            .any(|(_, mat)| matches!(mat.alpha_mode, AlphaMode::Mask(t) if (t - 0.5).abs() < 1e-4));
-        assert!(
-            has_masked_horizon,
-            "m10 horizon panorama must use AlphaMode::Mask(0.5) in raster mode (R9)"
-        );
+        let ring = (materials.iter())
+            .find(|(_, mat)| mat.depth_bias == CLASSIC_HORIZON_SORT_BIAS)
+            .unwrap()
+            .1;
+        assert_eq!(ring.alpha_mode, AlphaMode::Blend);
+        assert_eq!(ring.base_color.to_linear(), LinearRgba::WHITE);
+        let suns: Vec<f32> = (world.query::<&DirectionalLight>().iter(&world))
+            .map(|l| l.shadow_depth_bias)
+            .collect();
+        assert_eq!(suns, [RETAIL_SUN_MARK]);
+        let fog = build_distance_fog(&msa, &I82RenderConfig::default());
+        assert_eq!(fog.directional_light_exponent, FLAT_FOG_MARK);
     }
 }

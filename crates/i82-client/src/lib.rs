@@ -1903,7 +1903,8 @@ pub struct VfxAssets {
     pub flare_mat: Handle<StandardMaterial>,
     pub chaff_mat: Handle<StandardMaterial>,
     /// One per `puffs::PuffKind`, then the rocket ribbon.
-    pub puff_mats: [Handle<StandardMaterial>; puffs::KINDS + 1],
+    pub puff_mats: [Handle<StandardMaterial>; puffs::SLOTS],
+    pub puff_rects: puffs::PuffRects,
     pub lars_wave_mat: Handle<StandardMaterial>,
     pub laser_flare_mat: Handle<StandardMaterial>,
     /// `havik_fx.tga` in three places.
@@ -2105,7 +2106,18 @@ impl VfxAssets {
             (grass_roost_tex.clone(), AlphaMode::Blend),
             (leaf_burst_tex.clone(), AlphaMode::Blend),
             (trail_ribbon_tex, AlphaMode::Blend),
+            (None, AlphaMode::Blend),
         ];
+        let covering = std::array::from_fn(|kind| {
+            let (picture, mode) = &puff_mats[kind];
+            (*mode == AlphaMode::Blend).then(|| images.get(picture.as_ref()?))?
+        });
+        let (sheet, puff_rects) = puffs::shared_sheet(&covering)
+            .map_or((None, [None; puffs::KINDS]), |(image, rects)| {
+                (Some(images.add(image)), rects)
+            });
+        let mut puff_mats = puff_mats;
+        puff_mats[puffs::SHARED].0 = sheet;
         let mut slot = 0;
         let puff_mats = puff_mats.map(|(picture, alpha_mode)| {
             let kind = slot;
@@ -2115,7 +2127,6 @@ impl VfxAssets {
                 base_color_texture: picture,
                 fog_enabled: alpha_mode != AlphaMode::Add,
                 alpha_mode,
-                depth_bias: puffs::depth_bias(kind),
                 unlit: true,
                 double_sided: true,
                 cull_mode: None,
@@ -2263,6 +2274,7 @@ impl VfxAssets {
                 ..default()
             }),
             puff_mats,
+            puff_rects,
             chaff_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(0.92, 0.96, 1.0, 0.92),
                 base_color_texture: chaff_tex,
@@ -4217,7 +4229,9 @@ pub fn clamp_camera_against_world(
             .sample_height(best.x, best.z)
             .unwrap_or(pivot.y - 1.5)
     };
-    let clamped = Vec3::new(best.x, best.y.max(floor_y + 0.9), best.z);
+    // The view from behind the heels is meant to be that low.
+    let above = (desired.y - pivot.y + 1.0).clamp(0.3, 0.9);
+    let clamped = Vec3::new(best.x, best.y.max(floor_y + above), best.z);
     // Shorten the drop with the arm so the re-check stays on the same sightline.
     let low_off = low_off * ((clamped - pivot).length() / dist.max(0.01)).min(1.0);
     let post_hit = match (
@@ -4372,7 +4386,7 @@ fn side_look(offset: f32) -> f32 {
 /// Whether a camera stands so close to a person that it would look out from inside the body.
 fn too_close_to_see(eye: Vec3, feet: Vec3) -> bool {
     let spine = feet + Vec3::Y * (eye.y - feet.y).clamp(0.3, 1.8);
-    eye.distance(spine) < 0.7
+    eye.distance(spine) < 0.45
 }
 
 /// Target view of `0x100c3750`: behind one car, facing the other. The odd aim, from below the
@@ -5973,8 +5987,9 @@ pub fn step_simulation_system(
                     }
                     SimEvent::CarWanted { car_id } => {
                         queue_outbound_mp_json(format!(
-                            "{{\"type\":\"take_car\",\"car_id\":{}}}",
-                            sim_res.session.to_wire_vid(*car_id)
+                            "{{\"type\":\"take_car\",\"car_id\":{},\"load\":{}}}",
+                            sim_res.session.to_wire_vid(*car_id),
+                            serde_json::json!(own_vid.and_then(|id| sim_res.session.car_load(id)))
                         ));
                     }
                     SimEvent::PropBroken { prop_id, .. }
@@ -6652,7 +6667,7 @@ pub fn step_simulation_system(
     let (eng_wav_opt, rpm_val, eng_run_val, on_foot_val) =
         if let Some(pidx) = sim_res.session.player_vehicle_index() {
             let v = &sim_res.session.vehicles[pidx];
-            if player_engine_loop_active(v) {
+            if player_engine_loop_active(v) && !v.spec.silent_engine() {
                 (
                     Some(engine_wav_for_tier(
                         v.spec.engine_tier,
@@ -6991,7 +7006,7 @@ pub fn step_simulation_system(
                 if Some(v.id) == local_player_vid {
                     continue;
                 }
-                if v.is_active() && v.engine_running {
+                if v.is_active() && v.engine_running && !v.spec.silent_engine() {
                     let (gain, pan) = i82_audio::positional_stereo_mix(
                         v.position,
                         15.0,
@@ -7116,12 +7131,12 @@ pub fn step_simulation_system(
                         listener_pos,
                         listener_right,
                     );
+                    let rate = i82_audio::event_speed(ev, &wav, now_secs);
                     if dist_scale > 0.0
                         && !is_looping_weapon_wav(&wav)
-                        && bank.allow_copy(&wav, ev_pos, now_secs, min_int)
+                        && bank.allow_copy(&wav, ev_pos, now_secs, min_int, rate)
                     {
                         let vol_mix = bank.volume_scale(&wav);
-                        let rate = i82_audio::event_speed(ev, &wav, now_secs);
                         wasm_entry::queue_audio_event_json(format!(
                             "{{\"wav\":\"{wav}\",\"vol\":{:.3},\"pan\":{pan:.3},\"rate\":{rate:.2}}}",
                             (vol * 0.65 * dist_scale * vol_mix).clamp(0.0, 1.0)
@@ -7285,7 +7300,7 @@ pub fn step_simulation_system(
                 if Some(v.id) == local_player_vid {
                     continue;
                 }
-                if v.is_active() && v.engine_running {
+                if v.is_active() && v.engine_running && !v.spec.silent_engine() {
                     let (gain, pan) = i82_audio::positional_stereo_mix(
                         v.position,
                         15.0,
@@ -13007,7 +13022,13 @@ pub fn sync_sky_to_camera(
     }
 
     if let Some(sim_res) = active_sim.as_deref_mut() {
-        let lightning_boost = if sim_res.thunder_flash_timer > 0.0 {
+        // 0x101109b9: lightning lights every side of everything blue-white, for single frames.
+        let retail_flash = ug_cfg
+            .as_deref()
+            .filter(|c| !c.filmed)
+            .is_some_and(|c| sim_res.session.storm_flash() && c.altitude_blend(p.y) < 1.0);
+        let filmed = ug_cfg.as_deref().is_none_or(|c| c.filmed);
+        let lightning_boost = if filmed && sim_res.thunder_flash_timer > 0.0 {
             1.0
         } else {
             0.0
@@ -13083,6 +13104,20 @@ pub fn sync_sky_to_camera(
                 if sun.shadow_maps_enabled && sun.illuminance != surface_sun {
                     sun.illuminance = surface_sun;
                 }
+            }
+        }
+        if let Some(amb) = ambient.as_deref_mut() {
+            if retail_flash {
+                amb.color = Color::srgb(0.8, 0.8, 1.0);
+                amb.brightness = i82_render::headlight::RETAIL_FULL_AMBIENT;
+                for mut sun in &mut sun_q {
+                    sun.illuminance = 0.0;
+                }
+            } else if let Some(cfg) = ug_cfg.as_deref().filter(|c| !c.filmed && !c.enabled)
+                && sim_res.session.world.weather == i82_formats::ascii::WeatherKind::Thunderstorm
+                && amb.color != cfg.surface_ambient_color
+            {
+                amb.color = cfg.surface_ambient_color;
             }
         }
     }

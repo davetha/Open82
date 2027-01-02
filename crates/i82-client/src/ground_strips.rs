@@ -129,7 +129,11 @@ fn cell_uvs(code: usize) -> [[f32; 2]; 4] {
     } else {
         (0.0, 0.5)
     };
-    [(left, start), (left, end), (right, end), (right, start)].map(|(u, v)| [u0 + u, v0 + v])
+    [(left, start), (left, end), (right, end), (right, start)].map(|(u, v)| {
+        // Half a pixel in, or the next tile's clear edge shows as a crack between two cells.
+        let inside = |at: f32| 0.25 + (at - 0.25) * 31.0 / 32.0;
+        [u0 + inside(u), v0 + inside(v)]
+    })
 }
 
 fn strip_mesh(strip: &Strip, edges: &[[Vec3; 2]]) -> Mesh {
@@ -325,10 +329,10 @@ mod tests {
         for id in 0..32 {
             let code = cell_code(id, true, false);
             let uv = cell_uvs(code);
-            assert_eq!([uv[0][1], uv[3][1]], [tip(code); 2]);
+            assert_eq!([uv[0][1].round(), uv[3][1].round()], [tip(code); 2]);
             let code = cell_code(id, false, true);
             let uv = cell_uvs(code);
-            assert_eq!([uv[1][1], uv[2][1]], [tip(code); 2]);
+            assert_eq!([uv[1][1].round(), uv[2][1].round()], [tip(code); 2]);
             assert!(matches!(cell_code(id, false, false) & 3, 1 | 2));
         }
     }

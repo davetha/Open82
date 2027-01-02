@@ -31,6 +31,10 @@ const PACKET_BURST: f64 = 600.0;
 const RATE_LIMIT_WARNINGS: u32 = 3;
 /// Broken props remembered per room, mirroring the 120-hazard cap.
 const MAX_BROKEN_PROPS: usize = 4096;
+/// Things one packet may report as damaged.
+const MAX_HURTS: usize = 64;
+/// Turrets one car may report.
+const MAX_TURRETS: usize = 16;
 /// Ceilings for the attacker-authoritative combat numbers (retail tops out at 70000, L.A.R.S.).
 const MAX_DAMAGE_AMOUNT: f32 = 100_000.0;
 const MAX_FIRE_SPLASH: f32 = 80.0;
@@ -102,6 +106,9 @@ pub struct BotPose {
     pub armor: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<f32>,
+    /// Yaw and pitch of every turret.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turrets: Vec<[f32; 2]>,
     /// Set while the driver is out of the car.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub walker: Option<i82_sim::BotWalker>,
@@ -130,6 +137,8 @@ impl BotPose {
                 .into_iter()
                 .flatten()
                 .all(|v| (0.0..=1e7).contains(&v))
+            && self.turrets.len() <= MAX_TURRETS
+            && self.turrets.iter().flatten().all(|a| a.is_finite())
             && self
                 .walker
                 .as_ref()
@@ -166,6 +175,9 @@ pub struct ExtendedPeerState {
     pub rpm: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turret_yaw: Option<f32>,
+    /// Yaw and pitch of every turret.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turrets: Vec<[f32; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ang_vel: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -216,6 +228,10 @@ impl ExtendedPeerState {
             .is_some_and(|v| !v.is_finite() || v <= 0.0)
         {
             self.max_internal = None;
+        }
+        if self.turrets.len() > MAX_TURRETS || !self.turrets.iter().flatten().all(|a| a.is_finite())
+        {
+            self.turrets.clear();
         }
         if self.turret_yaw.is_some_and(|v| !v.is_finite()) {
             self.turret_yaw = None;
@@ -591,6 +607,13 @@ pub enum ClientPacket {
         by: Option<u32>,
         #[serde(default)]
         granted: bool,
+        /// The car's ammunition and damage: with a question the walker's own, else `car_id`'s.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        load: Option<i82_sim::CarLoad>,
+    },
+    /// Damage done to scenery that still stands, since the last such packet.
+    HurtProps {
+        props: Vec<(u32, f32)>,
     },
     /// The spawn marker one of the sender's drivers is about to appear at.
     ClaimSpawn {
@@ -660,11 +683,18 @@ pub enum ServerPacket {
     CarWanted {
         peer_id: u32,
         car_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        load: Option<i82_sim::CarLoad>,
     },
     CarTaken {
         peer_id: u32,
         car_id: u32,
         granted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        load: Option<i82_sim::CarLoad>,
+    },
+    PropsHurt {
+        props: Vec<(u32, f32)>,
     },
     Welcome {
         #[serde(default)]
@@ -707,6 +737,8 @@ pub enum ServerPacket {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         bots: Vec<BotPose>,
         broken_props: Vec<u32>,
+        #[serde(default)]
+        hurt_props: Vec<(u32, f32)>,
         #[serde(default)]
         active_hazards: Vec<ActiveHazardSnap>,
         mods: Vec<RoomModMeta>,
@@ -984,6 +1016,8 @@ struct RoomState {
     /// Token, id and team of players who left, so one who comes back gets their score again.
     departed: Vec<(String, u32, i32)>,
     broken_props: HashSet<u32>,
+    /// Damage so far to scenery that still stands.
+    hurt_props: HashMap<u32, f32>,
     /// Who has asked for which car and has no answer yet.
     car_wanted: HashMap<u32, u32>,
     active_hazards: Vec<StoredHazard>,
@@ -1177,7 +1211,15 @@ fn merged_flags(host: &[String], rules: MapWeaponRestrictions) -> Vec<String> {
 
 impl RoomState {
     /// Passes a walker's question to the car's owner, and the owner's answer to everybody.
-    fn take_car(&mut self, sender: u32, car_id: u32, by: Option<u32>, granted: bool) {
+    fn take_car(
+        &mut self,
+        sender: u32,
+        car_id: u32,
+        by: Option<u32>,
+        granted: bool,
+        load: Option<i82_sim::CarLoad>,
+    ) {
+        let load = load.filter(i82_sim::CarLoad::valid);
         let bot = (car_id >= FIRST_BOT_ID && !self.peers.contains_key(&car_id)).then_some(car_id);
         let Some(by) = by else {
             let owner = if bot.is_some() {
@@ -1190,6 +1232,7 @@ impl RoomState {
                 && let Ok(j) = serde_json::to_string(&ServerPacket::CarWanted {
                     peer_id: sender,
                     car_id,
+                    load,
                 })
             {
                 self.car_wanted.insert(sender, car_id);
@@ -1203,10 +1246,32 @@ impl RoomState {
                 peer_id: by,
                 car_id,
                 granted,
+                load,
             })
         {
             self.car_wanted.remove(&by);
             let _ = self.tx.send(RoomMessage::to_room(j));
+        }
+    }
+
+    /// Adds up what several players do to one thing, for the others and for late joiners.
+    fn hurt(&mut self, sender: u32, mut props: Vec<(u32, f32)>) {
+        props.truncate(MAX_HURTS);
+        props.retain(|(id, hurt)| {
+            (0.0..=1e6).contains(hurt)
+                && !self.broken_props.contains(id)
+                && (self.hurt_props.len() < MAX_BROKEN_PROPS || self.hurt_props.contains_key(id))
+        });
+        for &(id, hurt) in &props {
+            *self.hurt_props.entry(id).or_default() += hurt;
+        }
+        let others: Vec<u32> = (self.peers.keys().copied())
+            .filter(|&p| p != sender)
+            .collect();
+        if !props.is_empty()
+            && let Ok(j) = serde_json::to_string(&ServerPacket::PropsHurt { props })
+        {
+            let _ = self.tx.send(RoomMessage::to_peers(j, others));
         }
     }
 
@@ -1838,6 +1903,7 @@ impl MpHub {
                     peer_tokens: HashMap::new(),
                     departed: Vec::new(),
                     broken_props: HashSet::new(),
+                    hurt_props: HashMap::new(),
                     car_wanted: HashMap::new(),
                     active_hazards: Vec::new(),
                     latest_mode_sync: None,
@@ -2076,6 +2142,7 @@ impl MpHub {
                 peer_tokens: HashMap::new(),
                 departed: Vec::new(),
                 broken_props: HashSet::new(),
+                hurt_props: HashMap::new(),
                 car_wanted: HashMap::new(),
                 active_hazards: Vec::new(),
                 latest_mode_sync: None,
@@ -2130,6 +2197,7 @@ impl MpHub {
                     r.ai_bots = 0;
                     r.ai_difficulty = default_ai_difficulty();
                     r.broken_props.clear();
+                    r.hurt_props.clear();
                     r.active_hazards.clear();
                     r.mods.clear();
                     r.mod_total_bytes = 0;
@@ -2427,6 +2495,7 @@ impl MpHub {
                                         peer_tokens: HashMap::new(),
                                         departed: Vec::new(),
                                         broken_props: HashSet::new(),
+                                        hurt_props: HashMap::new(),
                                         car_wanted: HashMap::new(),
                                         active_hazards: Vec::new(),
                                         latest_mode_sync: None,
@@ -2511,6 +2580,7 @@ impl MpHub {
                                     };
                                     let existing: Vec<PeerPose> = r.peers.values().cloned().collect();
                                     let broken_props: Vec<u32> = r.broken_props.iter().copied().collect();
+                                    let hurt_props: Vec<(u32, f32)> = r.hurt_props.iter().map(|(&id, &hurt)| (id, hurt)).collect();
                                     // N5: prune expired hazards and include live hazards with remaining TTL for late joiners
                                     let now = std::time::Instant::now();
                                     r.active_hazards.retain(|h| h.expires_at > now);
@@ -2577,6 +2647,7 @@ impl MpHub {
                                         peers: existing,
                                         bots: r.bot_poses.clone(),
                                         broken_props,
+                                        hurt_props,
                                         active_hazards,
                                         mods,
                                         mod_token,
@@ -2885,6 +2956,7 @@ impl MpHub {
                                 if let Some(r) = rooms.get_mut(rk) {
                                     // Only a prop newly added to a set under the cap is relayed: a
                                     // full set takes no more ids and a repeat is not announced twice.
+                                    r.hurt_props.remove(&prop_id);
                                     if r.broken_props.len() < MAX_BROKEN_PROPS
                                         && r.broken_props.insert(prop_id)
                                         && let Ok(j) = serde_json::to_string(&ServerPacket::PropBroken {
@@ -2898,6 +2970,13 @@ impl MpHub {
                                 }
                             }
                         }
+                        ClientPacket::HurtProps { props } => {
+                            if let Some(rk) = &joined_room
+                                && let Some(r) = self.rooms.write().await.get_mut(rk)
+                            {
+                                r.hurt(peer_id, props);
+                            }
+                        }
                         ClientPacket::ClaimSpawn { car_id, marker } => {
                             if let Some(rk) = &joined_room
                                 && let Some(r) = self.rooms.read().await.get(rk)
@@ -2909,11 +2988,12 @@ impl MpHub {
                             car_id,
                             by,
                             granted,
+                            load,
                         } => {
                             if let Some(rk) = &joined_room {
                                 let mut rooms = self.rooms.write().await;
                                 if let Some(r) = rooms.get_mut(rk) {
-                                    r.take_car(peer_id, car_id, by, granted);
+                                    r.take_car(peer_id, car_id, by, granted, load);
                                 }
                             }
                         }
@@ -2995,6 +3075,7 @@ impl MpHub {
                                             let next_tc = effective_team_count(&mode, next_team_count);
                                             if r.arena != arena {
                                                 r.broken_props.clear();
+                                                r.hurt_props.clear();
                                                 r.active_hazards.clear();
                                                 r.bot_poses.clear();
                                             }
@@ -3125,6 +3206,7 @@ impl MpHub {
                                             true
                                         } else {
                                             r.broken_props.clear();
+                                            r.hurt_props.clear();
                                             r.active_hazards.clear();
                                             r.bot_poses.clear();
                                             r.latest_mode_sync = None;
@@ -3252,6 +3334,7 @@ impl MpHub {
                                             Some(format!("Not ready yet: {}", waiting.join(", ")))
                                         } else {
                                             r.broken_props.clear();
+                                            r.hurt_props.clear();
                                             r.active_hazards.clear();
                                             r.bot_poses.clear();
                                             r.latest_mode_sync = None;
@@ -3618,6 +3701,7 @@ mod tests {
             custom_bots: Vec::new(),
             peers: vec![],
             broken_props: vec![],
+            hurt_props: vec![],
             active_hazards: vec![],
             mods: vec![],
             mod_token: String::new(),
@@ -3842,6 +3926,7 @@ mod tests {
             custom_bots: Vec::new(),
             peers: vec![],
             broken_props: vec![],
+            hurt_props: vec![],
             active_hazards: vec![],
             mods: vec![],
             mod_token: String::new(),
@@ -4099,6 +4184,7 @@ mod tests {
             peer_tokens: HashMap::new(),
             departed: Vec::new(),
             broken_props: HashSet::new(),
+            hurt_props: HashMap::new(),
             car_wanted: HashMap::new(),
             active_hazards: Vec::new(),
             latest_mode_sync: None,
@@ -4410,6 +4496,7 @@ Vehicle_Data {
             peer_tokens: HashMap::new(),
             departed: Vec::new(),
             broken_props: HashSet::new(),
+            hurt_props: HashMap::new(),
             car_wanted: HashMap::new(),
             active_hazards: Vec::new(),
             latest_mode_sync: None,
@@ -4571,6 +4658,7 @@ Vehicle_Data {
             custom_bots: Vec::new(),
             peers: vec![],
             broken_props: vec![],
+            hurt_props: vec![],
             active_hazards: vec![snap.clone()],
             mods: vec![],
             mod_token: String::new(),
@@ -4620,6 +4708,7 @@ Vehicle_Data {
             peer_tokens: HashMap::new(),
             departed: Vec::new(),
             broken_props: HashSet::new(),
+            hurt_props: HashMap::new(),
             car_wanted: HashMap::new(),
             active_hazards: Vec::new(),
             latest_mode_sync: None,
@@ -4947,6 +5036,7 @@ Vehicle_Data {
                 rpm: None,
                 armor: Some(1200.0),
                 health: None,
+                turrets: vec![],
                 walker: None,
             });
             let mut car = bots[0].clone();
@@ -4998,12 +5088,13 @@ Vehicle_Data {
             car_id,
             by,
             granted,
+            load: None,
         };
         host.send(&take(host_id, Some(guest_id), true)).await;
         guest.send(&take(guest_id, None, false)).await;
         for car in [FIRST_BOT_ID, host_id] {
             guest.send(&take(car, None, false)).await;
-            host.expect("request", |p| matches!(p, ServerPacket::CarWanted { peer_id, car_id } if (*peer_id, *car_id) == (guest_id, car))).await;
+            host.expect("request", |p| matches!(p, ServerPacket::CarWanted { peer_id, car_id, .. } if (*peer_id, *car_id) == (guest_id, car))).await;
             guest.send(&take(car, Some(guest_id), true)).await;
             host.send(&take(car, Some(guest_id), car == host_id)).await;
             guest
@@ -5012,6 +5103,7 @@ Vehicle_Data {
                         peer_id,
                         car_id,
                         granted,
+                        ..
                     } => {
                         assert_eq!(
                             (*peer_id, *car_id, *granted),
@@ -6198,6 +6290,7 @@ Vehicle_Data {
                     rpm: None,
                     armor: Some(1200.0),
                     health: None,
+                    turrets: vec![],
                     walker: None,
                 });
             }
@@ -6271,6 +6364,26 @@ Vehicle_Data {
         })
         .await;
 
+        // Two players each crack a window; whoever comes later sees it cracked by both.
+        host.send(&ClientPacket::HurtProps {
+            props: vec![(43, 60.0), (42, 5.0), (44, f32::MAX)],
+        })
+        .await;
+        peer.expect(
+            "the host's share",
+            |p| matches!(p, ServerPacket::PropsHurt { props } if props == &[(43, 60.0)]),
+        )
+        .await;
+        peer.send(&ClientPacket::HurtProps {
+            props: vec![(43, 30.0)],
+        })
+        .await;
+        host.expect(
+            "the peer's share",
+            |p| matches!(p, ServerPacket::PropsHurt { props } if props == &[(43, 30.0)]),
+        )
+        .await;
+
         // Late joiner gets prop 42 in Welcome.broken_props.
         let mut late = Client::connect(addr).await;
         late.send(&join_packet(&room.room, "killfest", "LateJoiner"))
@@ -6282,8 +6395,13 @@ Vehicle_Data {
             .await
             .pop()
         {
-            Some(ServerPacket::Welcome { broken_props, .. }) => {
+            Some(ServerPacket::Welcome {
+                broken_props,
+                hurt_props,
+                ..
+            }) => {
                 assert_eq!(broken_props, vec![42]);
+                assert_eq!(hurt_props, vec![(43, 90.0)]);
             }
             other => panic!("unexpected welcome: {other:?}"),
         }

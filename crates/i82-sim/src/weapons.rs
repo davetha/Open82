@@ -1857,6 +1857,15 @@ pub fn step_turret_slew(
     slot.turret_pitch = (slot.turret_pitch + dp.clamp(-max_dp, max_dp)).clamp(MIN_PITCH, MAX_PITCH);
 }
 
+/// Turns another machine's turret to the angles it sent, no faster than the gun can.
+pub(crate) fn turn_turret_to(slot: &mut WeaponSlot, [yaw, pitch]: [f32; 2], dt: f32) {
+    let wrap = |a: f32| (a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU);
+    let way = wrap(yaw - slot.turret_yaw) - std::f32::consts::PI;
+    let (fast_yaw, fast_pitch) = (slot.yaw_rate.max(0.) * dt, slot.pitch_rate.max(0.) * dt);
+    slot.turret_yaw = wrap(slot.turret_yaw + way.clamp(-fast_yaw, fast_yaw)) - std::f32::consts::PI;
+    slot.turret_pitch += (pitch - slot.turret_pitch).clamp(-fast_pitch, fast_pitch);
+}
+
 /// Stage a single trigger sample with no preceding stream history.
 /// Live sessions retain Emitters across samples for jet reach and strip rows.
 #[allow(clippy::too_many_arguments)]

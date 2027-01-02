@@ -1039,7 +1039,7 @@ pub(crate) fn spawn_terrain_with_baker(
         grid.prepare_mesh_heap();
     }
     let (_, fog_max, clip_plane) = crate::effective_fog_range(&msa.world, cfg);
-    let terrain_vis_end = fog_max.max(clip_plane) * cfg.realism.reach();
+    let terrain_vis_end = fog_max.max(clip_plane) * cfg.realism.reach() * crate::side_reach(cfg);
     let mut fine_ground = crate::outdoor::surface::GroundArt::for_arena(cfg, &msa.world);
     let skins: Vec<_> = mrm
         .textures

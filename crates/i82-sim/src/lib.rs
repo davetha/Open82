@@ -33,6 +33,7 @@ use i82_vfs::VfsProvider;
 use serde::{Deserialize, Serialize};
 
 use crate::ai::compute_bot_goal;
+pub use crate::car_theft::CarLoad;
 pub use crate::cheats::{RETAIL_CHEAT_CODES, match_cheat_code_suffix};
 pub use crate::labels::WorldLabel;
 pub use crate::mission::resolve_profanity_vo_clip;
@@ -502,6 +503,9 @@ pub struct MpBotPose<'a> {
     pub rpm: f32,
     pub armor: f32,
     pub health: f32,
+    /// Yaw and pitch of every turret.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub turrets: Vec<[f32; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub walker: Option<BotWalker>,
 }
@@ -577,6 +581,9 @@ pub struct SimSession {
     remote_pose_targets: std::collections::HashMap<u32, RemotePoseTarget>,
     /// Another player's car this player has asked for, and until when to wait for the answer.
     wanted_car: Option<(u32, f32)>,
+    promised_cars: Vec<car_theft::Promise>,
+    /// Yaw and pitch of every turret of the other players' cars and bots, as they sent them.
+    remote_turrets: std::collections::HashMap<u32, Vec<[f32; 2]>>,
     /// Players who have just been given a car, and until when old news of them may arrive.
     boarding_peers: std::collections::HashMap<u32, f32>,
     remote_ped_targets: std::collections::HashMap<u32, RemotePedTarget>,
@@ -772,6 +779,11 @@ pub struct CuttingBlade {
 }
 
 impl SimSession {
+    /// Whether lightning lights the scene right now (0x100c9a7d).
+    pub fn storm_flash(&self) -> bool {
+        self.weather_state.flash
+    }
+
     /// For the sparks. Every machine works them out itself, other players' cars included.
     pub fn cutting_blades(&self) -> Vec<CuttingBlade> {
         self.cutter_strikes().blades
@@ -1456,6 +1468,8 @@ impl SimSession {
             remote_smoothing_enabled: false,
             remote_pose_targets: Default::default(),
             wanted_car: None,
+            promised_cars: Vec::new(),
+            remote_turrets: Default::default(),
             boarding_peers: Default::default(),
             remote_ped_targets: Default::default(),
             remote_seeking: Default::default(),
@@ -2206,18 +2220,24 @@ impl SimSession {
                     // score and any carried objective, but restore a drivable local loadout.
                     self.remote_vehicle_ids.retain(|&remote| remote != id);
                     self.remote_generations.remove(&id);
+                    self.remote_turrets.remove(&id);
                     self.stand_ins.remove(&id);
                     let driver = roster
                         .get_or_insert_with(|| roster::load(&self.world.level_name, vfs))
                         .get(slot);
                     let (spec, weapons, specials, contact) = self.bot_loadout(slot, driver, vfs);
                     let v = &mut self.vehicles[idx];
-                    v.spec = spec;
                     v.bot_aggression = driver.and_then(|r| r.aggression);
-                    v.contact_damage_bonus = contact;
                     v.engine_running = !v.destroyed;
-                    self.vehicle_weapons[idx] = weapons;
-                    self.vehicle_specials[idx] = specials;
+                    // A bot that took another car on the way keeps it, once that car is loaded.
+                    if spec.vdf_file.eq_ignore_ascii_case(&v.spec.vdf_file)
+                        || v.spec.cdf_file == "peer.cdf"
+                    {
+                        v.spec = spec;
+                        v.contact_damage_bonus = contact;
+                        self.vehicle_weapons[idx] = weapons;
+                        self.vehicle_specials[idx] = specials;
+                    }
                 }
                 continue;
             }
@@ -2333,6 +2353,7 @@ impl SimSession {
             rpm: v.rpm.round().clamp(0., 9999.),
             armor: v.armor.ceil(),
             health: v.internal.ceil(),
+            turrets: self.turret_angles(v.id),
             walker: self
                 .bots_on_foot
                 .iter()
@@ -3168,6 +3189,44 @@ impl SimSession {
         }
     }
 
+    /// Yaw and pitch of every turret on a car, in the order of its guns.
+    pub fn turret_angles(&self, id: u32) -> Vec<[f32; 2]> {
+        let guns = (self.vehicles.iter().position(|v| v.id == id))
+            .and_then(|i| self.vehicle_weapons.get(i));
+        (guns.into_iter().flatten())
+            .filter(|w| w.turreted)
+            .map(|w| [w.turret_yaw, w.turret_pitch])
+            .collect()
+    }
+
+    /// The same as another machine sent it. Its guns turn there and aim at nothing themselves.
+    pub fn set_remote_turrets(&mut self, id: u32, angles: Option<Vec<[f32; 2]>>) {
+        let Some(angles) = angles else {
+            return;
+        };
+        if angles.iter().flatten().all(|a| a.is_finite()) && self.remote_vehicle_ids.contains(&id) {
+            self.remote_turrets.insert(id, angles);
+        }
+    }
+
+    /// Somebody else damaged scenery that still stands on their machine. Returns nothing: what
+    /// breaks here by it is told to the room like any other.
+    pub fn hear_prop_hurt(&mut self, prop_id: u32, amount: f32) {
+        let Some(i) = (self.world.breakables.iter())
+            .position(|p| p.prop_id == prop_id && !p.broken && !p.script_only())
+            .filter(|_| amount.is_finite() && amount > 0.)
+        else {
+            return;
+        };
+        if self.world.breakables[i].hp > amount {
+            self.world.breakables[i].hp -= amount;
+        } else {
+            let start = self.events.len();
+            self.apply_remote_prop_broken(prop_id, Vec3::ZERO);
+            self.keep_net_events(start);
+        }
+    }
+
     /// What another player's engine sounds like. An older client does not say.
     pub fn set_remote_rpm(&mut self, id: u32, rpm: Option<f32>) {
         let rpm = rpm.filter(|r| (0. ..=9999.).contains(r));
@@ -3216,7 +3275,9 @@ impl SimSession {
                 target.target_ang_vel = av;
             }
         }
-        if let Some(ty) = turret_yaw.filter(|x| x.is_finite()) {
+        if let Some(ty) = turret_yaw.filter(|x| x.is_finite())
+            && !self.remote_turrets.contains_key(&vehicle_id)
+        {
             for slot in &mut self.vehicle_weapons[idx] {
                 if slot.turreted {
                     slot.turret_yaw = ty;
@@ -4583,6 +4644,7 @@ impl SimSession {
             });
         self.remote_vehicle_ids.retain(|&id| id != vehicle_id);
         self.remote_generations.remove(&vehicle_id);
+        self.remote_turrets.remove(&vehicle_id);
         self.stand_ins.remove(&vehicle_id);
         self.remote_pedestrians.retain(|p| p.peer_id != vehicle_id);
         self.balance_mp_bots();
@@ -5374,9 +5436,21 @@ impl SimSession {
                 }
                 bot_targets[vi]
             };
+            let told = (self.remote_vehicle_ids.contains(&shooter.id))
+                .then(|| self.remote_turrets.get(&shooter.id))
+                .flatten();
+            let mut aims = told.map(|a| a.iter());
             for w in wlist {
                 w.step_cooldown(dt);
-                weapons::step_turret_slew(w, shooter, tgt_ref, dt);
+                match &mut aims {
+                    Some(aims) if w.turreted => {
+                        if let Some(&aim) = aims.next() {
+                            weapons::turn_turret_to(w, aim, dt);
+                        }
+                    }
+                    Some(_) => {}
+                    None => weapons::step_turret_slew(w, shooter, tgt_ref, dt),
+                }
             }
         }
         for (car, slots) in self.vehicles.iter().zip(&mut self.vehicle_specials) {
@@ -10879,8 +10953,10 @@ mod tests {
                         let state = loadout(&sim, id);
                         assert_eq!(state.is_none(), absent);
                         if let Some((_, chassis, _, weapons, specials)) = state {
-                            assert!(!matches!(chassis.as_str(), "peer.cdf" | "bus.cdf"));
-                            assert!(!weapons.is_empty() && !specials.is_empty());
+                            assert_ne!(chassis, "peer.cdf");
+                            // The bus a bot already drives here carries no guns.
+                            let armed = !weapons.is_empty() && !specials.is_empty();
+                            assert!(armed || chassis == "bus.cdf");
                         }
                         continue;
                     }

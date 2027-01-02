@@ -393,6 +393,11 @@ fn extract_sbx_weapon_hardpoints(model: &SbxModel) -> Vec<(String, Vec3)> {
 impl VehiclePhysicsSpec {
     // Both hidden aircraft VDFs are Bunker_Object. Their locomotion
     // differs from static emplacements, but the dispatch table is BUNK.
+    /// A gun emplacement whose data names no engine sound has none (0x1007c760).
+    pub fn silent_engine(&self) -> bool {
+        self.is_bunker() && self.engine_sound.is_none() && self.engine_perf_sound.is_none()
+    }
+
     pub(crate) fn is_bunker(&self) -> bool {
         matches!(
             self.locomotion,
@@ -928,7 +933,7 @@ pub struct VehicleInput {
     pub steer_is_analog: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct InternalDamage {
     pub engine: f32,
     pub transmission: f32,

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::audio::{AudioPlayer, AudioSinkPlayback, PlaybackMode, PlaybackSettings, Volume};
@@ -173,13 +174,15 @@ impl I82AudioBank {
 
     /// At most two copies of a file play at once (0x101eefae). `min_interval` holds back repeats
     /// from the same spot only, so that two crashes in one moment are both heard. The browser
-    /// does not know the length of a file here and counts the copies in `app.js`.
+    /// does not know the length of a file here and counts the copies in `app.js`. `speed` is how
+    /// fast this copy plays.
     pub fn allow_copy(
         &mut self,
         wav: &str,
         place: Option<Vec3>,
         now_secs: f32,
         min_interval: f32,
+        speed: f32,
     ) -> bool {
         const SAME_SPOT: f32 = 6.0;
         let key = wav.trim().to_ascii_lowercase();
@@ -198,7 +201,7 @@ impl I82AudioBank {
         }
         copies.push(PlayingCopy {
             started: now_secs,
-            ends: now_secs + seconds,
+            ends: now_secs + seconds / speed.max(0.1),
             place,
         });
         true
@@ -1788,9 +1791,11 @@ pub fn one_shot_speed(wav: &str, now_secs: f32) -> f32 {
     if varies { random_speed(now_secs) } else { 1.0 }
 }
 
-/// `rand() % 30 + 85` percent; the time is random enough.
+/// `rand() % 30 + 85` percent, drawn anew for every sound, also for two in one frame.
 pub fn random_speed(now_secs: f32) -> f32 {
-    let mut n = now_secs.to_bits().wrapping_mul(0x9e37_79b9);
+    static DRAWN: AtomicU32 = AtomicU32::new(0);
+    let drawn = DRAWN.fetch_add(0x6d2b_79f5, Ordering::Relaxed);
+    let mut n = (now_secs.to_bits() ^ drawn).wrapping_mul(0x9e37_79b9);
     n ^= n >> 15;
     (85 + n.wrapping_mul(0x85eb_ca6b) % 30) as f32 / 100.0
 }
@@ -2105,14 +2110,15 @@ pub fn play_sim_events_audio_for(
                 let Some(handle) = bank.load_or_get(&wav, vfs, audio_assets) else {
                     continue;
                 };
-                if !bank.allow_copy(&wav, source, now_secs, min_int) {
+                let speed = event_speed(ev, &wav, now_secs);
+                if !bank.allow_copy(&wav, source, now_secs, min_int, speed) {
                     continue;
                 }
                 let vol_mix = bank.volume_scale(&wav);
                 let volume = (bank.sfx_volume * (vol_scale * gain * vol_mix)).clamp(0.0, 1.0);
                 let settings = PlaybackSettings::DESPAWN
                     .with_volume(Volume::Linear(volume))
-                    .with_speed(event_speed(ev, &wav, now_secs));
+                    .with_speed(speed);
                 // Match the browser's center deadband. This also leaves UI
                 // and other non-positional clips in their original channels.
                 if pan.abs() > 0.02
@@ -2840,6 +2846,8 @@ mod tests {
                 .map(|i| random_speed(i as f32 * 0.37))
                 .all(|s| (0.85..1.15).contains(&s))
         );
+        let same_frame: HashSet<u32> = (0..10).map(|_| random_speed(5.0).to_bits()).collect();
+        assert!(same_frame.len() > 3);
         assert_eq!(one_shot_speed("whmgun.wav", 3.7), 1.0);
 
         let game_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
@@ -3500,7 +3508,7 @@ mod tests {
         bank.seconds.insert("rockhit.wav".into(), 1.3);
         let here = Some(Vec3::ZERO);
         let there = Some(Vec3::X * 40.);
-        let mut ask = |place, now| bank.allow_copy("RockHit.wav", place, now, 0.28);
+        let mut ask = |place, now| bank.allow_copy("RockHit.wav", place, now, 0.28, 1.0);
         assert!(ask(here, 1.0));
         assert!(!ask(here, 1.1), "the same crash again");
         assert!(ask(there, 1.1), "another crash at the same moment");

@@ -4,12 +4,49 @@
 
 use crate::bots_on_foot::BotOnFoot;
 use crate::pedestrian::{ControlMode, PedestrianState};
+use crate::vehicle::InternalDamage;
+use crate::weapons::WeaponSlot;
 use crate::{SimEvent, SimSession};
+use serde::{Deserialize, Serialize};
 
 /// How long a walker waits for an answer (0x10098be8).
 const ANSWER_SECONDS: f32 = 4.0;
 /// How long old news of the walker may still come in after the swap.
 const STALE_SECONDS: f32 = 2.0;
+/// How long a promised car waits for the room's word.
+const PROMISE_SECONDS: f32 = 3.0;
+
+/// What only the machine that drives a car knows about it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CarLoad {
+    /// Shots, charge and seconds until ready, per gun.
+    pub guns: Vec<(u32, f32, f32)>,
+    pub specials: Vec<(u32, f32, f32)>,
+    pub damage: InternalDamage,
+}
+
+impl CarLoad {
+    pub fn valid(&self) -> bool {
+        let banks = [&self.guns, &self.specials];
+        let d = self.damage;
+        banks.iter().all(|b| b.len() <= 32)
+            && (banks.iter().flat_map(|b| b.iter()))
+                .all(|(_, charge, wait)| charge.is_finite() && wait.is_finite())
+            && [d.engine, d.transmission, d.suspension, d.brakes]
+                .iter()
+                .all(|v| (0. ..=1.).contains(v))
+    }
+}
+
+/// A car this machine will give away once the server has told the room.
+#[derive(Clone)]
+pub(crate) struct Promise {
+    by: u32,
+    car: u32,
+    until: f32,
+    /// What the walker's old car holds; this machine gets that one.
+    left: Option<CarLoad>,
+}
 
 impl SimSession {
     fn car_index(&self, id: u32) -> Option<usize> {
@@ -27,9 +64,50 @@ impl SimSession {
         self.events.push(SimEvent::CarWanted { car_id });
     }
 
-    /// Somebody else's walker wants the car `car`, which this machine drives. Gives it away and
-    /// returns true, or leaves everything as it is.
-    pub fn answer_car_request(&mut self, by: u32, car: u32) -> bool {
+    pub fn car_load(&self, id: u32) -> Option<CarLoad> {
+        let i = self.car_index(id)?;
+        let bank = |slots: &[WeaponSlot]| {
+            slots
+                .iter()
+                .map(|s| (s.ammo, s.recharge_accum, s.cooldown))
+                .collect()
+        };
+        Some(CarLoad {
+            guns: bank(self.vehicle_weapons.get(i)?),
+            specials: bank(self.vehicle_specials.get(i)?),
+            damage: self.vehicles[i].internal_damage,
+        })
+    }
+
+    fn set_car_load(&mut self, id: u32, load: &CarLoad) {
+        let Some(i) = self.car_index(id).filter(|_| load.valid()) else {
+            return;
+        };
+        for (slots, sent) in [
+            (&mut self.vehicle_weapons[i], &load.guns),
+            (&mut self.vehicle_specials[i], &load.specials),
+        ] {
+            // Another number of guns means another build, which this machine does not know yet.
+            if slots.len() == sent.len() {
+                for (slot, &(ammo, charge, wait)) in slots.iter_mut().zip(sent) {
+                    slot.ammo = ammo.min(slot.max_ammo);
+                    slot.recharge_accum = charge;
+                    slot.cooldown = wait;
+                }
+            }
+        }
+        self.vehicles[i].internal_damage = load.damage;
+    }
+
+    /// Somebody else's walker wants the car `car`, which this machine drives. Says whether they
+    /// may have it. It changes hands when the server passes the answer on, because by then the
+    /// walker may have asked for another car or left.
+    pub fn answer_car_request(&mut self, by: u32, car: u32, left: Option<CarLoad>) -> bool {
+        let now = self.sim_time;
+        self.promised_cars.retain(|p| now < p.until);
+        if self.promised_cars.iter().any(|p| p.car == car) {
+            return false;
+        }
         let (Some(vi), Some(_)) = (self.car_index(car), self.car_index(by)) else {
             return false;
         };
@@ -61,13 +139,12 @@ impl SimSession {
             self.turn_over(vi, sign);
             return false;
         }
-        if vi == 0 {
-            if self.player_control != ControlMode::OnFoot && !self.exit_to_pedestrian(true) {
-                return false;
-            }
-            self.interaction_delay = 0.5;
-        }
-        self.trade_cars(by, car);
+        self.promised_cars.push(Promise {
+            by,
+            car,
+            until: now + PROMISE_SECONDS,
+            left,
+        });
         true
     }
 
@@ -88,13 +165,40 @@ impl SimSession {
         (self.pending_cheats.events).push(SimEvent::VehiclePushed { position });
     }
 
-    /// The owner has answered. Every machine in the room but the owner's calls this.
-    pub fn car_answered(&mut self, by: u32, car: u32, granted: bool) {
+    /// The owner has answered, and the server tells every machine in the room.
+    pub fn car_answered(&mut self, by: u32, car: u32, granted: bool, load: Option<CarLoad>) {
+        if !self.remote_vehicle_ids.contains(&car) {
+            let asked = |p: &Promise| (p.by, p.car) == (by, car);
+            let Some(i) = self.promised_cars.iter().position(asked) else {
+                return;
+            };
+            let promise = self.promised_cars.swap_remove(i);
+            if !granted {
+                return;
+            }
+            if let Some(left) = &promise.left {
+                self.set_car_load(by, left);
+            }
+            if self.vehicles.first().is_some_and(|v| v.id == car) {
+                if self.player_control != ControlMode::OnFoot {
+                    self.exit_to_pedestrian(true);
+                }
+                self.interaction_delay = 0.5;
+            }
+            self.trade_cars(by, car);
+            return;
+        }
         let mine = self.vehicles.first().is_some_and(|v| v.id == by);
         if mine {
             self.wanted_car = None;
         }
-        if !granted || !self.trade_cars(by, car) {
+        if !granted {
+            return;
+        }
+        if let Some(load) = &load {
+            self.set_car_load(car, load);
+        }
+        if !self.trade_cars(by, car) {
             return;
         }
         if mine && self.player_control == ControlMode::OnFoot && self.pedestrian.health > 0. {
@@ -123,6 +227,7 @@ impl SimSession {
         theirs.driver_lost |= evicted && !self.remote_vehicle_ids.contains(&car) && vi != 0;
         for id in [by, car] {
             self.remote_pose_targets.remove(&id);
+            self.remote_turrets.remove(&id);
         }
         if self.remote_vehicle_ids.contains(&by) {
             self.boarding_peers
@@ -233,11 +338,23 @@ mod tests {
         ben.vehicles[1].position = left_behind;
 
         // Not from ten metres away, and not by somebody who is in a car.
-        assert!(!ben.answer_car_request(ANN, id));
+        assert!(!ben.answer_car_request(ANN, id, None));
         walker(&mut ben, ANN, door - to_car.normalize() * 10., yaw);
-        assert!(!ben.answer_car_request(ANN, id));
+        assert!(!ben.answer_car_request(ANN, id, None));
         ben.remote_pedestrians[0].position = door;
-        assert!(ben.answer_car_request(ANN, id));
+        let worn = CarLoad {
+            damage: InternalDamage {
+                brakes: 0.5,
+                ..Default::default()
+            },
+            ..ben.car_load(ANN).unwrap()
+        };
+        assert!(ben.answer_car_request(ANN, id, Some(worn)));
+        // Nothing moves before the room knows, and nobody else gets it meanwhile.
+        assert_ne!(ben.player_control, ControlMode::OnFoot);
+        assert!(!ben.answer_car_request(ANN, id, None));
+        ben.car_answered(ANN, id, true, None);
+        assert_eq!(ben.vehicles[0].internal_damage.brakes, 0.5);
 
         assert_eq!(ben.player_control, ControlMode::OnFoot);
         assert_eq!(ben.vehicles[0].id, id);
@@ -250,7 +367,66 @@ mod tests {
         assert!(!ben.is_stale_state(ANN, false));
         assert!(!ben.is_stale_state(ANN, true));
         // The car is gone, so a second request finds the bus 40 m off.
-        assert!(!ben.answer_car_request(ANN, id));
+        assert!(!ben.answer_car_request(ANN, id, None));
+    }
+
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn wave346_the_room_shares_scratches_guns_and_stolen_bots() {
+        let Some(mut ann) = machine(ANN, BEN) else {
+            return;
+        };
+        // Ben's half of the damage counts, and the thing breaks here with the second half.
+        let Some(mut mall) = load_test_session_mode("m03", GameMode::KillFest, false) else {
+            return;
+        };
+        let prop = (mall.world.breakables.iter())
+            .find(|p| !p.broken && !p.script_only())
+            .unwrap();
+        let (id, hp) = (prop.prop_id, prop.hp);
+        let whole =
+            |s: &SimSession| (s.world.breakables.iter()).any(|p| p.prop_id == id && !p.broken);
+        mall.hear_prop_hurt(id, hp * 0.6);
+        assert!(whole(&mall) && mall.world.prop_hurts.is_empty());
+        mall.hear_prop_hurt(id, hp * 0.6);
+        assert!(!whole(&mall) && !mall.broken_by_peer(id));
+
+        // His turret turns where he says, not at Ann.
+        let mut gun = ann.vehicle_weapons[0][0].clone();
+        gun.turreted = true;
+        (gun.yaw_rate, gun.pitch_rate) = (2., 2.);
+        ann.vehicle_weapons[1].push(gun);
+        ann.set_remote_turrets(BEN, Some(vec![[3., 0.5]]));
+        for _ in 0..40 {
+            ann.step(FIXED_DT, &PlayerCommand::default());
+        }
+        let [yaw, pitch] = ann.turret_angles(BEN)[0];
+        assert!(
+            (yaw - 1.).abs() < 0.05 && (pitch - 0.5).abs() < 0.01,
+            "{yaw} {pitch}"
+        );
+
+        // The host leaves while bot 1000 drives a stolen bus.
+        let at = ann.vehicles[0].position + Vec3::new(60., 1., 0.);
+        let bot = crate::FIRST_BOT_ID;
+        ann.upsert_remote_vehicle(
+            bot,
+            "Bot".into(),
+            0,
+            "busstock.vdf".into(),
+            at,
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            false,
+        );
+        let vfs = i82_vfs::LocalDirProvider::open(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82"),
+        )
+        .unwrap();
+        ann.set_mp_ai_config(1, 1, true, &vfs);
+        let bus = ann.vehicles.iter().find(|v| v.id == bot).unwrap();
+        assert_eq!(bus.spec.vdf_file, "busstock.vdf");
+        assert!(ann.is_host_bot(bot));
     }
 
     #[test]
@@ -269,7 +445,7 @@ mod tests {
         let to_car = car.position - door;
         walker(&mut ben, ANN, door, to_car.x.atan2(to_car.z));
         // The answer is no, because the car stays Ben's, but Ben is out and it rolls over.
-        assert!(!ben.answer_car_request(ANN, id));
+        assert!(!ben.answer_car_request(ANN, id, None));
         assert_eq!(ben.player_control, ControlMode::OnFoot);
         assert_eq!(ben.vehicles[0].spec.vdf_file, stock);
         assert!(ben.vehicles[0].angular_velocity.length() > 2.);
@@ -329,9 +505,16 @@ mod tests {
         assert!(!ann.step(FIXED_DT, &press).iter().any(wanted));
 
         let me = ann.vehicles[0].id;
-        ann.car_answered(me, BEN, false);
+        ann.car_answered(me, BEN, false, None);
         assert_eq!(ann.player_control, ControlMode::OnFoot);
-        ann.car_answered(me, BEN, true);
+        // A bus has no guns, so it gets one from her car.
+        let gun = ann.vehicle_weapons[0][0].clone();
+        assert!(gun.ammo > 1);
+        ann.vehicle_weapons[1].push(gun);
+        let mut load = ann.car_load(BEN).unwrap();
+        load.guns[0].0 = 1;
+        ann.car_answered(me, BEN, true, Some(load));
+        assert_eq!(ann.vehicle_weapons[0][0].ammo, 1);
         assert_eq!(ann.player_control, ControlMode::InVehicle(me));
         assert_eq!(ann.vehicles[0].spec.vdf_file, "busstock.vdf");
         assert!(ann.vehicles[0].occupied && !ann.vehicles[1].occupied);

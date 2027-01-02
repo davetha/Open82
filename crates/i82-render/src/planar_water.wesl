@@ -51,7 +51,9 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
 
     let fog_start = water.fog_color_start.w;
     let fog_end = max(water.fog_end_refl_strength.x, fog_start + 1.0);
-    let fog_t = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0) * fog.base_color.a;
+    let depth = -(view.view_from_world * vec4<f32>(in.world_position.xyz, 1.0)).z;
+    let reach = select(dist, depth, fog.directional_light_exponent < 0.0);
+    let fog_t = clamp((reach - fog_start) / (fog_end - fog_start), 0.0, 1.0) * fog.base_color.a;
     rgb = mix(rgb, water.fog_color_start.rgb, fog_t);
 
     let alpha = select(

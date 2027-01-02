@@ -120,6 +120,8 @@ pub struct ShellNetClient {
     pub peers: Vec<LobbyPeerInfo>,
     pub chat_log: Vec<String>,
     pub pending_broken_props: Vec<u32>,
+    pub pending_hurt_props: Vec<(u32, f32)>,
+    pub hurt_accum: f32,
     pub pending_hazards: Vec<(
         u32,
         i82_sim::weapons::HazardKind,
@@ -191,6 +193,8 @@ impl ShellNetClient {
             peers: Vec::new(),
             chat_log: Vec::new(),
             pending_broken_props: Vec::new(),
+            pending_hurt_props: Vec::new(),
+            hurt_accum: 0.0,
             pending_hazards: Vec::new(),
             pending_remote_custom_vdfs: std::collections::HashMap::new(),
             last_rtt_ms: 0,
@@ -460,6 +464,7 @@ impl ShellNetClient {
         self.current_room_id = None;
         self.peers.clear();
         self.pending_broken_props.clear();
+        self.pending_hurt_props.clear();
         self.pending_hazards.clear();
         self.pending_remote_custom_vdfs.clear();
         self.room_ai_bots = 0;

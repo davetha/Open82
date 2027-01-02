@@ -1,6 +1,6 @@
 //! The original's headlight falls off gently and ignores how the surface faces. Bevy's spot light
 //! gives a white patch at the bumper and darkness beyond it, so its shader gets a special case.
-//! The second patch here mends Bevy's clear coat.
+//! The other patches mend Bevy's clear coat and bring back the 1999 sunlight and fog.
 
 use std::borrow::Cow;
 
@@ -11,6 +11,43 @@ use bevy::shader::{Shader, Source};
 pub const BEAM_RANGE: f32 = 60.0005;
 /// Lumens of a fully lit beam. The shader only looks at the fraction of this.
 pub const BEAM_INTENSITY: f32 = 2_800_000.0;
+
+/// Shadow bias of a sun that lights like the original. That sun casts no shadow maps, so the
+/// number is free to tell the shader.
+pub const RETAIL_SUN_MARK: f32 = -1982.0;
+/// Illuminance that lights a surface facing such a sun fully, at Bevy's default exposure.
+pub const RETAIL_FULL_SUN: f32 = std::f32::consts::PI * RETAIL_FULL_AMBIENT;
+/// Ambient light that shows a picture as it is, at the same exposure.
+pub const RETAIL_FULL_AMBIENT: f32 = 998.0;
+/// Fog exponent that measures fog along the view direction like the original (0x1016a081),
+/// instead of in a sphere around the camera.
+pub const FLAT_FOG_MARK: f32 = -1.0;
+
+const SUN_DIRECTION: &str = "let L = (*light).direction_to_light.xyz;
+    var derived_input = derive_lighting_input(N, V, L);";
+const FOG_DISTANCE: &str = "let distance = length(view_to_world);";
+
+/// 0x1011097c: the square of the cosine, with no shine.
+fn with_retail_sun(source: &str) -> Option<String> {
+    let sun = format!(
+        "if (*light).shadow_depth_bias < {:.1} {{
+        let facing = saturate(dot(N, (*light).direction_to_light.xyz));
+        return (*input).diffuse_color * (*light).color.rgb * facing * facing / 3.14159265;
+    }}
+    {SUN_DIRECTION}",
+        RETAIL_SUN_MARK * 0.5
+    );
+    (source.matches(SUN_DIRECTION).count() == 1).then(|| source.replace(SUN_DIRECTION, &sun))
+}
+
+fn with_flat_fog(source: &str) -> Option<String> {
+    let flat = "let distance = select(
+        length(view_to_world),
+        -view_transformations::position_world_to_view(fragment_world_position).z,
+        fog_params.directional_light_exponent < 0.0,
+    );";
+    (source.matches(FOG_DISTANCE).count() == 1).then(|| source.replace(FOG_DISTANCE, flat))
+}
 
 const SPOT_RETURN: &str = "return point_light * spot_attenuation * texture_sample;";
 
@@ -44,7 +81,9 @@ fn patch_bevy_shaders(
         let patched = shaders.get(*id).and_then(|s| {
             let source = s.source.as_str();
             if s.path.ends_with("pbr_lighting.wesl") {
-                Some(with_beam(source))
+                Some(with_beam(source).and_then(|s| with_retail_sun(&s)))
+            } else if s.path.ends_with("pbr_functions.wesl") {
+                Some(with_flat_fog(source))
             } else if s.path.ends_with("pbr_fragment.wesl") {
                 Some(with_coat_normal(source))
             } else {
@@ -57,7 +96,9 @@ fn patch_bevy_shaders(
                     shader.source = Source::Wesl(Cow::Owned(source));
                 }
             }
-            Some(None) => error!("A Bevy shader changed: headlights or car paint look wrong"),
+            Some(None) => {
+                error!("A Bevy shader changed: headlights, sun, fog or car paint look wrong")
+            }
             None => {}
         }
     }
@@ -91,12 +132,26 @@ mod tests {
     }
 
     #[test]
+    fn the_sun_and_fog_lines_are_replaced_once() {
+        let sun = with_retail_sun(&format!("a {SUN_DIRECTION} b")).unwrap();
+        assert!(sun.contains("facing * facing") && sun.contains("< -991.0"));
+        assert!(with_flat_fog(&format!("{FOG_DISTANCE}{FOG_DISTANCE}")).is_none());
+        assert!(
+            with_flat_fog(FOG_DISTANCE)
+                .unwrap()
+                .contains("position_world_to_view")
+        );
+    }
+
+    #[test]
     fn bevy_still_has_the_line_the_beam_replaces() {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, AssetPlugin::default()));
         app.init_asset::<Shader>();
-        let shader =
-            Shader::from_wesl(format!("fn f() {{ {SPOT_RETURN} }}"), "x/pbr_lighting.wesl");
+        let shader = Shader::from_wesl(
+            format!("fn f() {{ {SUN_DIRECTION} {SPOT_RETURN} }}"),
+            "x/pbr_lighting.wesl",
+        );
         let handle = app.world_mut().resource_mut::<Assets<Shader>>().add(shader);
         app.add_plugins(HeadlightPlugin);
         app.update();

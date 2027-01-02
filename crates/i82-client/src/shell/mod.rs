@@ -3831,6 +3831,9 @@ fn shell_net_and_art_poll_system(
             sim.session.apply_remote_prop_broken(prop_id, Vec3::ZERO);
             sim.old_ruins.props.insert(prop_id);
         }
+        for (prop_id, hurt) in net.pending_hurt_props.drain(..) {
+            sim.session.hear_prop_hurt(prop_id, hurt);
+        }
         for (owner, kind, pos, radius, damage, life) in net.pending_hazards.drain(..) {
             sim.session
                 .spawn_remote_hazard_with_ttl(owner, kind, pos, radius, damage, life);
@@ -3987,6 +3990,21 @@ fn shell_net_and_art_poll_system(
         }
     }
 
+    // Each player's shots count on everybody's copy of a window.
+    net.hurt_accum += time.delta_secs();
+    if net.ws_connected
+        && net.in_match
+        && net.hurt_accum >= 0.2
+        && let Some(sim) = active_sim.as_deref_mut()
+        && !sim.session.world.prop_hurts.is_empty()
+    {
+        net.hurt_accum = 0.0;
+        let props: Vec<(u32, f32)> = sim.session.world.prop_hurts.drain().collect();
+        for part in props.chunks(64) {
+            net.send_ws_json(serde_json::json!({"type": "hurt_props", "props": part}).to_string());
+        }
+    }
+
     if net.ws_connected
         && net.in_match
         && pending.next_level.is_none()
@@ -4088,6 +4106,7 @@ fn shell_net_and_art_poll_system(
                 "engine_running": player.engine_running,
                 "rpm": player.rpm.round(),
                 "turret_yaw": turret_yaw,
+                "turrets": sim.session.turret_angles(player.id),
                 "ang_vel": [player.angular_velocity.x, player.angular_velocity.y, player.angular_velocity.z],
                 "selected_weapon": sim.session.selected_weapon.min(255) as u8,
                 "seeking": sim.session.player_seeking(),
@@ -4236,6 +4255,7 @@ fn handle_ws_packet(
                     }
                 }
             }
+            net.pending_hurt_props = json_hurts(v.get("hurt_props"));
             net.pending_hazards.clear();
             if let Some(arr) = v.get("active_hazards").and_then(|a| a.as_array()) {
                 for h in arr {
@@ -4472,6 +4492,7 @@ fn handle_ws_packet(
             // Those belong to the game that was running when we joined.
             if ty != "match_changed" || arena != net.current_arena {
                 net.pending_broken_props.clear();
+                net.pending_hurt_props.clear();
                 net.pending_hazards.clear();
             }
             net.current_arena = arena.clone();
@@ -4606,6 +4627,7 @@ fn handle_ws_packet(
                             .and_then(|x| x.as_u64())
                             .map(|x| x as u8),
                     );
+                    sim.session.set_remote_turrets(pid, json_turrets(p));
                     sim.session.set_remote_seeking(pid, json_seeking(p));
                     sim.session.set_remote_magnet(pid, json_f32(p, "magnet"));
                     sim.session.set_remote_darts(pid, json_darts(p));
@@ -4698,19 +4720,18 @@ fn handle_ws_packet(
                 let s = &mut sim.session;
                 let (by, local) = (s.from_wire_vid(peer), s.from_wire_vid(car));
                 if kind == "car_wanted" {
-                    let granted = s.answer_car_request(by, local);
+                    let granted = s.answer_car_request(by, local, json_load(&v));
+                    let load = s.car_load(local).filter(|_| granted);
                     net.send_ws_json(
-                        serde_json::json!({"type": "take_car", "car_id": car, "by": peer, "granted": granted})
+                        serde_json::json!({"type": "take_car", "car_id": car, "by": peer, "granted": granted, "load": load})
                             .to_string(),
                     );
-                } else if s.vehicles.iter().any(|v| v.id == local)
-                    && (s.remote_vehicle_ids.contains(&local))
-                {
-                    // The owner has made the change already, before answering.
+                } else if s.vehicles.iter().any(|v| v.id == local) {
                     s.car_answered(
                         by,
                         local,
                         v.get("granted").and_then(|b| b.as_bool()) == Some(true),
+                        json_load(&v),
                     );
                 }
             }
@@ -4730,6 +4751,16 @@ fn handle_ws_packet(
             } else if let Some(sim) = active_sim {
                 let vel = json_vec3(v.get("velocity"));
                 sim.session.hear_remote_prop_broken(prop_id, vel);
+            }
+        }
+        "props_hurt" => {
+            let hurts = json_hurts(v.get("props"));
+            if loading {
+                net.pending_hurt_props.extend(hurts);
+            } else if let Some(sim) = active_sim {
+                for (id, hurt) in hurts {
+                    sim.session.hear_prop_hurt(id, hurt);
+                }
             }
         }
         "peer_killed" => {
@@ -4869,6 +4900,7 @@ fn apply_host_bots(
         let bflags = b.get("flags").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
         let bwb = b.get("wheel_blown").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
         session.set_remote_vehicle_visuals(bid, bsteer, bflags, bwb, foot.map_or(0, |w| w.anim));
+        session.set_remote_turrets(bid, json_turrets(b));
         session.set_remote_seeking(bid, json_seeking(b));
         session.set_remote_magnet(bid, json_f32(b, "magnet"));
         session.set_remote_darts(bid, json_darts(b));
@@ -4886,6 +4918,20 @@ fn apply_host_bots(
             None,
         );
     }
+}
+
+fn json_load(v: &serde_json::Value) -> Option<i82_sim::CarLoad> {
+    serde_json::from_value(v.get("load")?.clone()).ok()
+}
+
+/// Yaw and pitch of each turret; `None` from a client that does not send them.
+fn json_turrets(v: &serde_json::Value) -> Option<Vec<[f32; 2]>> {
+    serde_json::from_value(v.get("turrets")?.clone()).ok()
+}
+
+fn json_hurts(v: Option<&serde_json::Value>) -> Vec<(u32, f32)> {
+    v.and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default()
 }
 
 /// Shows the empty cars of the map, which the host keeps.

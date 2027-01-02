@@ -540,7 +540,7 @@ pub(crate) struct WeatherState {
     heading: f32,
     particle_delay: f32,
     storm_delay: f32,
-    flash: bool,
+    pub(crate) flash: bool,
 }
 
 impl WeatherState {
@@ -782,6 +782,8 @@ pub struct SimWorld {
     /// The leaves of each gate where they stand when it is open.
     pub(crate) open_leaves: BTreeMap<u32, usize>,
     pub mesh_colliders: Vec<MeshCollider>,
+    /// Damage this machine did to things that still stand, until the room is told.
+    pub prop_hurts: HashMap<u32, f32>,
     pub breakables: Vec<BreakableProp>,
     pub gates: Vec<GateInstance>,
     // Static GATE placements answer script queries without entering
@@ -1919,6 +1921,7 @@ impl SimWorld {
             wrecks,
             open_leaves,
             mesh_colliders,
+            prop_hurts: HashMap::new(),
             breakables,
             gates,
             static_gates,
@@ -3560,6 +3563,8 @@ impl SimWorld {
         }
         if self.breakables[i].hp > amount {
             self.breakables[i].hp -= amount;
+            let id = self.breakables[i].prop_id;
+            *self.prop_hurts.entry(id).or_default() += amount;
             false
         } else {
             self.break_prop(i, impulse, events).is_some()
