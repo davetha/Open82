@@ -307,9 +307,9 @@ impl SurfaceClass {
             Self::Polished => p(0.34, 0.0, 0.50, 0.30, 0.0, 0.85),
             Self::Wood => p(0.72, 0.0, 0.32, 0.70, 0.0060, 0.30),
             Self::Metal => p(0.50, 0.38, 0.50, 0.55, 0.0040, 0.60),
-            Self::Earth => p(0.90, 0.0, 0.22, 0.80, 0.0050, 0.65),
-            Self::Sand => p(0.86, 0.0, 0.25, 0.65, 0.0040, 0.55),
-            Self::Rock => p(0.80, 0.0, 0.32, 0.90, 0.0070, 0.75),
+            Self::Earth => p(0.90, 0.0, 0.22, 0.80, 0.0050, 0.15),
+            Self::Sand => p(0.86, 0.0, 0.25, 0.65, 0.0040, 0.12),
+            Self::Rock => p(0.80, 0.0, 0.32, 0.90, 0.0070, 0.35),
             Self::Grass => p(0.88, 0.0, 0.24, 0.75, 0.0050, 0.20),
             Self::Snow => p(0.78, 0.0, 0.28, 0.45, 0.0040, 0.0),
             Self::Ice => p(0.16, 0.0, 0.50, 0.20, 0.0, 0.40),
@@ -355,7 +355,8 @@ pub fn wet_response(roughness: f32, metallic: f32, wetness: f32) -> (f32, f32) {
     let porosity = ((roughness - 0.5) / 0.4).clamp(0.0, 1.0) * (1.0 - metallic.clamp(0.0, 1.0));
     // The retail art already bakes in shading, so stop well short of the paper's 0.2 floor.
     let albedo = 1.0 - wetness * porosity * 0.40;
-    let wet = (roughness * (0.62 - 0.12 * porosity)).max(0.08);
+    // Loose ground soaks the water up, so it darkens more than it shines.
+    let wet = (roughness * (0.62 + 0.14 * porosity)).max(0.08);
     (albedo, roughness + (wet - roughness) * wetness)
 }
 
@@ -702,7 +703,9 @@ impl SurfaceMaps {
                 LinearRgba::new(c.red * albedo, c.green * albedo, c.blue * albedo, c.alpha).into();
             // The water film is its own smooth dielectric layer over the rough ground.
             mat.clearcoat = mat.clearcoat.max(p.film * self.wetness);
-            mat.clearcoat_perceptual_roughness = 0.16;
+            // Smooth only where it can stand: on soil and rough rock it breaks up.
+            let broken = ((p.roughness - 0.5) / 0.4).clamp(0.0, 1.0);
+            mat.clearcoat_perceptual_roughness = 0.16 + 0.44 * broken * broken;
         }
         let Some(depth) = &self.depth else {
             return false;

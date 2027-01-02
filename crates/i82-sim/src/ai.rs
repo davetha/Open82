@@ -95,7 +95,7 @@ pub(super) use crate::modes::bot_goal as compute_bot_goal;
 
 // The retail Tube is one way. A direct path to the elevated H_REGEN
 // marker from the back or side leads into its skirt, below the trigger.
-#[cfg_attr(test, derive(Clone))]
+#[derive(Clone)]
 pub(super) struct RegenApproach {
     marker: Vec3,
     entry: Vec3,

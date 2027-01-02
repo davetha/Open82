@@ -457,6 +457,8 @@ pub struct PendingSceneReload {
     pub next_weather: Option<i82_formats::ascii::WeatherKind>,
     pub next_custom_ai_roster: Option<Vec<i82_sim::CustomBotConfig>>,
     pub clear_custom_ai_roster: bool,
+    /// A game saved in the middle, to go on with once its level stands again.
+    pub next_moment: Option<shell::moment::Moment>,
 }
 
 /// Cutting lasers and flame throwers work on every tick. Ten `fire` and `damage` messages a
@@ -689,6 +691,8 @@ pub struct KeyBindings {
     pub view_nearer: KeyCode,
     /// Stands still without a menu, alone only (0x100d7e9a).
     pub pause: KeyCode,
+    /// "Shift LOD Down" and "Up" (0x100d91d4) had no key in 1999. One key does both here.
+    pub slow_motion: KeyCode,
 }
 
 impl Default for KeyBindings {
@@ -748,6 +752,7 @@ impl Default for KeyBindings {
             view_farther: KeyCode::NumpadAdd,
             view_nearer: KeyCode::NumpadSubtract,
             pause: KeyCode::Pause,
+            slow_motion: KeyCode::Backslash,
         }
     }
 }
@@ -811,6 +816,7 @@ impl KeyBindings {
             view_farther: KeyCode::NumpadAdd,
             view_nearer: KeyCode::NumpadSubtract,
             pause: KeyCode::Pause,
+            slow_motion: KeyCode::Backslash,
         }
     }
 }
@@ -1035,12 +1041,15 @@ impl KeyBindings {
         if let Some(k) = get("pause") {
             self.pause = k;
         }
+        if let Some(k) = get("slow_motion") {
+            self.slow_motion = k;
+        }
     }
 
     pub fn to_json(&self) -> String {
         let f = |k: KeyCode| keycode_to_name(k).unwrap_or("KeyW");
         format!(
-            "{{\n  \"accelerate\": \"{}\",\n  \"brake\": \"{}\",\n  \"steer_left\": \"{}\",\n  \"steer_right\": \"{}\",\n  \"handbrake\": \"{}\",\n  \"fire\": \"{}\",\n  \"use_special\": \"{}\",\n  \"cycle_weapon\": \"{}\",\n  \"cycle_special\": \"{}\",\n  \"group_weapons\": \"{}\",\n  \"target_enemy\": \"{}\",\n  \"target_friendly\": \"{}\",\n  \"handgun\": \"{}\",\n  \"horn\": \"{}\",\n  \"exit_enter\": \"{}\",\n  \"map\": \"{}\",\n  \"start_engine\": \"{}\",\n  \"headlights\": \"{}\",\n  \"poetry\": \"{}\",\n  \"respawn\": \"{}\",\n  \"mute_audio\": \"{}\",\n  \"ped_roll_left\": \"{}\",\n  \"ped_roll_right\": \"{}\",\n  \"hardpoint_1\": \"{}\",\n  \"hardpoint_2\": \"{}\",\n  \"hardpoint_3\": \"{}\",\n  \"hardpoint_4\": \"{}\",\n  \"hardpoint_5\": \"{}\",\n  \"hardpoint_6\": \"{}\",\n  \"special_1\": \"{}\",\n  \"special_2\": \"{}\",\n  \"special_3\": \"{}\",\n  \"special_4\": \"{}\",\n  \"special_5\": \"{}\",\n  \"view_interior\": \"{}\",\n  \"view_chase\": \"{}\",\n  \"view_target\": \"{}\",\n  \"view_cinematic\": \"{}\",\n  \"look_left\": \"{}\",\n  \"look_right\": \"{}\",\n  \"look_back\": \"{}\",\n  \"show_scores\": \"{}\",\n  \"chat\": \"{}\",\n  \"team_chat\": \"{}\",\n  \"binoculars\": \"{}\",\n  \"view_next\": \"{}\",\n  \"view_last\": \"{}\",\n  \"view_farther\": \"{}\",\n  \"view_nearer\": \"{}\",\n  \"pause\": \"{}\"\n}}\n",
+            "{{\n  \"accelerate\": \"{}\",\n  \"brake\": \"{}\",\n  \"steer_left\": \"{}\",\n  \"steer_right\": \"{}\",\n  \"handbrake\": \"{}\",\n  \"fire\": \"{}\",\n  \"use_special\": \"{}\",\n  \"cycle_weapon\": \"{}\",\n  \"cycle_special\": \"{}\",\n  \"group_weapons\": \"{}\",\n  \"target_enemy\": \"{}\",\n  \"target_friendly\": \"{}\",\n  \"handgun\": \"{}\",\n  \"horn\": \"{}\",\n  \"exit_enter\": \"{}\",\n  \"map\": \"{}\",\n  \"start_engine\": \"{}\",\n  \"headlights\": \"{}\",\n  \"poetry\": \"{}\",\n  \"respawn\": \"{}\",\n  \"mute_audio\": \"{}\",\n  \"ped_roll_left\": \"{}\",\n  \"ped_roll_right\": \"{}\",\n  \"hardpoint_1\": \"{}\",\n  \"hardpoint_2\": \"{}\",\n  \"hardpoint_3\": \"{}\",\n  \"hardpoint_4\": \"{}\",\n  \"hardpoint_5\": \"{}\",\n  \"hardpoint_6\": \"{}\",\n  \"special_1\": \"{}\",\n  \"special_2\": \"{}\",\n  \"special_3\": \"{}\",\n  \"special_4\": \"{}\",\n  \"special_5\": \"{}\",\n  \"view_interior\": \"{}\",\n  \"view_chase\": \"{}\",\n  \"view_target\": \"{}\",\n  \"view_cinematic\": \"{}\",\n  \"look_left\": \"{}\",\n  \"look_right\": \"{}\",\n  \"look_back\": \"{}\",\n  \"show_scores\": \"{}\",\n  \"chat\": \"{}\",\n  \"team_chat\": \"{}\",\n  \"binoculars\": \"{}\",\n  \"view_next\": \"{}\",\n  \"view_last\": \"{}\",\n  \"view_farther\": \"{}\",\n  \"view_nearer\": \"{}\",\n  \"pause\": \"{}\",\n  \"slow_motion\": \"{}\"\n}}\n",
             f(self.accelerate),
             f(self.brake),
             f(self.steer_left),
@@ -1091,6 +1100,7 @@ impl KeyBindings {
             f(self.view_farther),
             f(self.view_nearer),
             f(self.pause),
+            f(self.slow_motion),
         )
     }
 
@@ -12336,6 +12346,7 @@ pub fn process_pending_reload(
     let Some(next_level) = pending.next_level.take() else {
         return;
     };
+    let moment = pending.next_moment.take();
     if let Some(cache) = vfx_cache.as_deref_mut() {
         cache.clear();
     }
@@ -12623,6 +12634,12 @@ pub fn process_pending_reload(
                     .session
                     .set_player_vehicle(vdf, vfs.provider.as_ref());
                 new_sim.persisted_vehicle_vdf = Some(vdf.clone());
+            }
+            if let Some(moment) = moment
+                && preserved_peer_id.is_none()
+                && moment.is_on(&next_level)
+            {
+                moment.restore(&mut new_sim);
             }
             clear_color.0 = fog.color;
             if let Ok((camera, mut tf, mut fly)) = cam_q.single_mut() {

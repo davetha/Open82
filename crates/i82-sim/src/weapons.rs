@@ -2739,7 +2739,7 @@ impl ProjectileWorld<'_> {
 
 // Keep source and damage beside the event index. Cosmetic explosions
 // never enter this list, and the serialized Explosion stays unchanged.
-#[cfg_attr(test, derive(Clone))]
+#[derive(Clone)]
 pub(crate) struct BlastSource {
     pub event: usize,
     pub owner: Option<u32>,

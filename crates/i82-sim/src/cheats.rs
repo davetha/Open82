@@ -2,8 +2,7 @@ use super::*;
 
 // Commands arrive between steps. Keep the blast indices relative to the next
 // event stream so the normal damage, score and respawn paths run exactly once.
-#[derive(Default)]
-#[cfg_attr(test, derive(Clone))]
+#[derive(Default, Clone)]
 pub(super) struct PendingCheats {
     pub events: Vec<SimEvent>,
     pub blasts: Vec<weapons::BlastSource>,

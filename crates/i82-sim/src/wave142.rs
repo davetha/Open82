@@ -663,3 +663,28 @@ fn a_car_that_never_loads_is_mentioned_once() {
     }
     assert_eq!(lines, 1);
 }
+
+/// "Save Here" keeps a copy of the running game, so the copy must go on just as the game does.
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn a_kept_game_goes_on_exactly_like_the_first() {
+    for level in ["m10", "t03"] {
+        let Some(mut sim) = load_test_session_mode(level, GameMode::KillFest, true) else {
+            return;
+        };
+        let mut drive = PlayerCommand::default();
+        drive.vehicle.throttle = 1.0;
+        for _ in 0..80 * 5 {
+            sim.step(FIXED_DT, &drive);
+        }
+        let mut kept = sim.clone();
+        let places = |s: &mut SimSession| {
+            for _ in 0..80 * 5 {
+                s.step(FIXED_DT, &drive);
+            }
+            let cars = s.vehicles.iter().map(|v| (v.id, v.position, v.armor));
+            (s.sim_time, cars.collect::<Vec<_>>())
+        };
+        assert_eq!(places(&mut sim), places(&mut kept), "{level}");
+    }
+}

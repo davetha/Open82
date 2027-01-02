@@ -491,7 +491,7 @@ struct RemotePedTarget {
 /// News of a held flame thrower come every 0.1 s.
 const REMOTE_FLAME_SECONDS: f32 = 0.25;
 
-#[cfg_attr(test, derive(Clone))]
+#[derive(Clone)]
 pub struct SimSession {
     pub world: SimWorld,
     regen_approaches: Vec<ai::RegenApproach>,

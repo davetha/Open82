@@ -359,7 +359,7 @@ fn parse_materials(text: &str, surfaces: &mut Vec<SurfaceDef>) -> Vec<([u8; 2], 
     records
 }
 
-#[cfg_attr(test, derive(Clone))]
+#[derive(Clone)]
 struct RoadTriangle {
     points: [Vec2; 3],
     material: Material,
@@ -588,7 +588,7 @@ fn collider_cell(coord: f32) -> i32 {
     (coord / COLLIDER_GRID_CELL).floor() as i32
 }
 
-#[cfg_attr(test, derive(Clone))]
+#[derive(Clone)]
 struct ColliderSpatialGrid {
     mesh_len: usize,
     box_len: usize,
@@ -708,7 +708,7 @@ impl Iterator for ColliderIdxIter<'_> {
     }
 }
 
-#[cfg_attr(test, derive(Clone))]
+#[derive(Clone)]
 pub struct SimWorld {
     entity_audio: surfaces::EntityAudio,
     prop_audio: HashMap<u32, String>,

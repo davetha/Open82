@@ -1,6 +1,7 @@
 pub mod art;
 pub mod drag;
 pub mod garage;
+pub mod moment;
 pub mod net;
 pub mod own_cars;
 pub mod paint;
@@ -73,6 +74,7 @@ impl Plugin for DynaDyneShellPlugin {
                     shell_input_system,
                     shell_pointer_hit_test_system,
                     drag::garage_drag_system,
+                    lost_keys_system,
                     shell_button_system,
                     sync_credits_audio_system,
                     turn_credits_system,
@@ -950,6 +952,15 @@ fn queue_launch_spec(shell: &mut ShellState, pending: &mut PendingSceneReload, s
             pending.clear_custom_ai_roster = true;
         }
     }
+    // Only trying the same game again keeps its saved moment.
+    let other_game = shell
+        .last_launch
+        .as_ref()
+        .is_some_and(|l| l.mode != spec.mode || l.is_mission != spec.is_mission);
+    if other_game || shell.moment.as_ref().is_some_and(|m| !m.is_on(&spec.level)) {
+        shell.moment = None;
+    }
+    pending.next_moment = None;
     shell.last_launch = Some(spec);
 
     #[cfg(target_arch = "wasm32")]
@@ -1122,6 +1133,38 @@ fn play_shell_sfx(
     }
 }
 
+/// Keys of Lost Features that only work alone: save here, go back to it, and slow motion.
+fn lost_keys_system(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut clock: ResMut<Time<Virtual>>,
+    shell: Option<Res<ShellState>>,
+    sim: Option<Res<ActiveSim>>,
+    mut actions: ResMut<PendingShellActions>,
+    mut slow: Local<bool>,
+) {
+    let (Some(shell), Some(sim)) = (shell, sim) else {
+        return;
+    };
+    let may = shell.lost_features && sim.session.local_peer_id.is_none();
+    if may && !shell.open && !shell.ingame_chat_open {
+        *slow ^= keys.just_pressed(sim.keybindings.slow_motion);
+        for (key, action) in [
+            (KeyCode::F6, ShellAction::SaveMoment),
+            (KeyCode::F8, ShellAction::LoadMoment),
+        ] {
+            if keys.just_pressed(key) && !sim.keybindings.uses(key) {
+                actions.actions.push(action);
+            }
+        }
+    }
+    *slow &= may;
+    // The original then counted 5 ms for every picture, a third of the time at 60 a second.
+    let speed = if *slow && !shell.open { 0.3 } else { 1.0 };
+    if clock.relative_speed() != speed {
+        clock.set_relative_speed(speed);
+    }
+}
+
 /// The pause key's sounds (`0x100d7f01`, refused online `0x100d7ebe`), and the clock of all smoke,
 /// rain and flying pieces: it stands still with the game, but runs for a menu opened over it.
 #[allow(clippy::too_many_arguments)]
@@ -1264,7 +1307,9 @@ fn shell_button_system(
     let Some(shell) = shell.as_deref_mut() else {
         return;
     };
-    if !shell.open {
+    // Only the keys for a saved moment work without the menu.
+    let keyed = |a: &ShellAction| matches!(a, ShellAction::SaveMoment | ShellAction::LoadMoment);
+    if !shell.open && !actions.iter().all(keyed) {
         return;
     }
 
@@ -1474,6 +1519,30 @@ fn shell_button_system(
                         Some(shell.ia_bots),
                         Some(shell.ia_skill),
                     );
+                }
+            }
+            ShellAction::SaveMoment => {
+                let note = shell.save_moment(active_sim.as_deref());
+                if !shell.open
+                    && let Some(sim) = active_sim.as_deref_mut()
+                {
+                    sim.session.push_feed(note.clone());
+                }
+                shell.status_message = Some(note);
+                shell.dirty = true;
+            }
+            ShellAction::LoadMoment => {
+                if let Some(moment) = shell.usable_moment().cloned()
+                    && !net.ws_connected
+                {
+                    let spec = shell
+                        .last_launch
+                        .clone()
+                        .unwrap_or_else(|| moment.launch_spec());
+                    queue_launch_spec(shell, &mut pending, spec);
+                    pending.next_moment = Some(moment);
+                } else if let Some(sim) = active_sim.as_deref_mut() {
+                    sim.session.push_feed("There is no saved game here.".into());
                 }
             }
             ShellAction::ExitToMainMenu => {
@@ -3702,6 +3771,8 @@ fn shell_net_and_art_poll_system(
         let next = next_campaign_mission(&sh.active_level);
         let mut pay = None;
         if succeeded {
+            // Going back into it would pay for the mission twice.
+            sh.moment = None;
             if let Some(saved) = ShellPersistedSettings::changed_elsewhere() {
                 sh.adopt_progress(saved);
             }

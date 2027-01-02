@@ -518,6 +518,7 @@ pub const KEYBIND_LABELS: &[(&str, &str)] = &[
     ("view_farther", "Chase View Farther (Lost Features)"),
     ("view_nearer", "Chase View Nearer (Lost Features)"),
     ("pause", "Pause"),
+    ("slow_motion", "Slow Motion (Lost Features)"),
 ];
 
 pub fn get_keybind(kb: &KeyBindings, id: &str) -> KeyCode {
@@ -572,6 +573,7 @@ pub fn get_keybind(kb: &KeyBindings, id: &str) -> KeyCode {
         "view_farther" => kb.view_farther,
         "view_nearer" => kb.view_nearer,
         "pause" => kb.pause,
+        "slow_motion" => kb.slow_motion,
         _ => KeyCode::Unidentified(bevy::input::keyboard::NativeKeyCode::Unidentified),
     }
 }
@@ -628,6 +630,7 @@ fn assign_keybind_raw(kb: &mut KeyBindings, id: &str, code: KeyCode) {
         "view_farther" => kb.view_farther = code,
         "view_nearer" => kb.view_nearer = code,
         "pause" => kb.pause = code,
+        "slow_motion" => kb.slow_motion = code,
         _ => {}
     }
 }
@@ -773,6 +776,8 @@ pub struct ShellState {
     /// The player's own build from the settings, until the car list has loaded.
     pub saved_custom_vdf: Option<String>,
     pub own_cars: Vec<super::own_cars::OwnCar>,
+    /// The game saved in the middle.
+    pub moment: Option<super::moment::Moment>,
     pub saved_games: Vec<super::saved_games::SavedGame>,
     /// The name typed for the next one.
     pub saved_game_name: String,
@@ -938,6 +943,7 @@ impl ShellState {
             garage: GarageEditorState::default(),
             garage_snapshot: None,
             saved_custom_vdf: None,
+            moment: None,
             saved_games: Vec::new(),
             saved_game_name: String::new(),
             own_cars: Vec::new(),

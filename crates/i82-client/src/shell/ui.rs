@@ -183,6 +183,8 @@ pub enum ShellAction {
     Nav(ShellScreen),
     ResumeOrQuickDrive,
     RestartCurrent,
+    SaveMoment,
+    LoadMoment,
     ExitToMainMenu,
     /// Starts the campaign over at the first mission.
     NewTrip,
@@ -1382,7 +1384,7 @@ pub fn rebuild_shell_ui_system(
     }
 
     if shows_pause_strip(shell) {
-        render_pause_strip(&mut commands, content_entity, shell, &chrome);
+        render_pause_strip(&mut commands, content_entity, shell, &net, &chrome);
     }
 
     if let Some(err) = &shell.loading_error {
@@ -1713,6 +1715,18 @@ fn render_bottom_hardware_keys(
     }
 }
 
+/// Saving and loading in the middle of a game played alone.
+fn moment_keys(shell: &ShellState, net: &ShellNetClient) -> Vec<(&'static str, ShellAction)> {
+    let mut keys = Vec::new();
+    if shell.lost_features && !net.ws_connected && !shell.game_over() {
+        keys.push(("Save Here", ShellAction::SaveMoment));
+    }
+    if !net.ws_connected && shell.usable_moment().is_some() {
+        keys.push(("Load", ShellAction::LoadMoment));
+    }
+    keys
+}
+
 fn pause_title(shell: &ShellState) -> String {
     let name = level_title(&shell.active_level);
     let state = if shell.match_result.is_some() {
@@ -1735,6 +1749,7 @@ fn render_pause_strip(
     commands: &mut Commands,
     parent: Entity,
     shell: &ShellState,
+    net: &ShellNetClient,
     chrome: &ShellChromeSprites,
 ) {
     let bar = commands
@@ -1797,6 +1812,9 @@ fn render_pause_strip(
             C_AMBER,
             chrome,
         );
+    }
+    for (label, action) in moment_keys(shell, net) {
+        spawn_small_btn(commands, btns, label, action, C_MINT, chrome);
     }
     spawn_small_btn(
         commands,
@@ -5448,7 +5466,7 @@ fn render_lost_features_screen(
     spawn_push_btn(
         commands,
         parent,
-        "Lost Features Mod (Cut Bikes / UFO / Heli / Robot / m07a / Low Gravity / Cut Weapons / Cut Audio / Base Signs / Old Loading Screen / Binoculars / View Other Cars / Chase Distance / 3D Explosions / Desert Plants / Punch on Foot / Uncut Meeting at the Base)",
+        "Lost Features Mod (Cut Bikes / UFO / Heli / Robot / m07a / Low Gravity / Cut Weapons / Cut Audio / Base Signs / Old Loading Screen / Binoculars / Save Here (F6, F8) / Slow Motion / View Other Cars / Chase Distance / 3D Explosions / Desert Plants / Punch on Foot / Uncut Meeting at the Base)",
         if shell.lost_features { "ON" } else { "OFF" },
         ShellAction::LostToggleMaster,
         chrome,
@@ -6457,6 +6475,9 @@ fn render_mobile_shell(
         .skip(usize::from(shell.online_game_over()))
         {
             spawn_mobile_chip_btn(commands, hdr, label, action, color, chrome);
+        }
+        for (label, action) in moment_keys(shell, net) {
+            spawn_mobile_chip_btn(commands, hdr, label, action, C_MINT, chrome);
         }
         spawn_mobile_chip_btn(
             commands,
@@ -7758,6 +7779,16 @@ fn render_match_result_screen(
                     "Credits",
                     "CONTINUE",
                     ShellAction::ResultNextMission,
+                    chrome,
+                );
+            }
+            if !*succeeded && shell.usable_moment().is_some() {
+                spawn_push_btn(
+                    commands,
+                    btns,
+                    "Load Saved Moment",
+                    "LOAD",
+                    ShellAction::LoadMoment,
                     chrome,
                 );
             }
