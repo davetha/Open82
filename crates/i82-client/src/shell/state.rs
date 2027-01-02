@@ -304,13 +304,16 @@ pub enum TextFieldId {
 
 /// The host types these in the original: $4,000-$80,000, 1-999 minutes and up to 300 seconds
 /// (shell 0x10095d72, 0x100972e7).
-pub const HOST_BUDGETS: [u32; 10] = [
-    0, 4_000, 7_500, 10_000, 15_000, 20_000, 30_000, 40_000, 60_000, 80_000,
+pub const HOST_BUDGETS: [u32; 16] = [
+    0, 4_000, 5_000, 6_000, 7_500, 10_000, 12_500, 15_000, 17_500, 20_000, 25_000, 30_000, 40_000,
+    50_000, 60_000, 80_000,
 ];
 /// The original's editor goes up to 999 in single steps (shell 0x1009cb30).
-pub const IA_SCORES: [u32; 12] = [0, 5, 10, 15, 20, 25, 30, 50, 75, 100, 250, 999];
-pub const HOST_TIMES: [u32; 11] = [0, 5, 10, 15, 20, 30, 45, 60, 90, 120, 240];
-pub const HOST_POTATO_TIMES: [u32; 8] = [15, 30, 45, 60, 90, 120, 180, 300];
+pub const SCORE_LIMITS: [u32; 16] = [0, 1, 2, 3, 5, 10, 15, 20, 25, 30, 40, 50, 75, 100, 250, 999];
+pub const HOST_TIMES: [u32; 16] = [0, 1, 2, 3, 5, 10, 15, 20, 25, 30, 45, 60, 90, 120, 240, 999];
+pub const HOST_POTATO_TIMES: [u32; 16] = [
+    15, 30, 45, 60, 75, 90, 105, 120, 135, 150, 165, 180, 210, 240, 270, 300,
+];
 
 pub const WEIGHT_CLASS_LIMITS: &[(&str, &str)] = &[
     ("", "Any Class"),

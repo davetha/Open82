@@ -29,8 +29,8 @@ use crate::shell::garage::{PartDrop, grid_for_vehicle, weapons_with_lost};
 use crate::shell::net::{LobbyPeerInfo, NetEvent, ShellNetClient, default_server_base_url};
 use crate::shell::state::{
     ALL_GAME_MODES, ArenaResultRow, DropdownId, GraphicsPreset, HOST_BUDGETS, HOST_POTATO_TIMES,
-    HOST_TIMES, IA_SCORES, KEYBIND_LABELS, LOST_AUDIO_PER_PAGE, LOST_WEATHERS, LaunchSpec,
-    MatchResultSummary, ONLINE_GAME_MODES, ShellCatalogRes, ShellPersistedSettings, ShellScreen,
+    HOST_TIMES, KEYBIND_LABELS, LOST_AUDIO_PER_PAGE, LOST_WEATHERS, LaunchSpec, MatchResultSummary,
+    ONLINE_GAME_MODES, SCORE_LIMITS, ShellCatalogRes, ShellPersistedSettings, ShellScreen,
     ShellState, TextFieldId, TripSlotUse, WEIGHT_CLASS_LIMITS, is_lost_rule, lost_weather_index,
     next_campaign_mission, set_keybind, trip_place_after,
 };
@@ -1113,6 +1113,13 @@ fn build_join_packet_json(
     .to_string()
 }
 
+/// Shell 0x100040ad: one of three at random, the same within one second.
+fn fit_sound(now_secs: f32) -> &'static str {
+    use std::hash::BuildHasher;
+    let pick = bevy::platform::hash::FixedHasher.hash_one(now_secs as u32);
+    ["fit0.wav", "fit1.wav", "fit2.wav"][(pick % 3) as usize]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn play_shell_sfx(
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] commands: &mut Commands,
@@ -1882,7 +1889,7 @@ fn shell_button_system(
                         shell.ia_time_limit_min = HOST_TIMES[idx.min(HOST_TIMES.len() - 1)];
                     }
                     DropdownId::IaCondition => {
-                        shell.ia_condition_limit = IA_SCORES[idx.min(IA_SCORES.len() - 1)];
+                        shell.ia_condition_limit = SCORE_LIMITS[idx.min(SCORE_LIMITS.len() - 1)];
                     }
                     DropdownId::HostArena => {
                         let len = shell.available_arenas(&catalog).len().max(1);
@@ -1911,8 +1918,7 @@ fn shell_button_system(
                         shell.host_time_limit_min = HOST_TIMES[idx.min(HOST_TIMES.len() - 1)];
                     }
                     DropdownId::HostCondition => {
-                        const SCORES: [u32; 8] = [0, 5, 10, 15, 20, 25, 30, 50];
-                        shell.host_condition_limit = SCORES[idx.min(SCORES.len() - 1)];
+                        shell.host_condition_limit = SCORE_LIMITS[idx.min(SCORE_LIMITS.len() - 1)];
                     }
                     DropdownId::HostPotato => {
                         shell.host_potato_timer_sec =
@@ -2346,8 +2352,7 @@ fn shell_button_system(
                             y,
                             &all_weapons,
                         ) {
-                            let fit_wav =
-                                ["fit0.wav", "fit1.wav", "fit2.wav"][((x + y) as usize) % 3];
+                            let fit_wav = fit_sound(now_secs);
                             play_shell_sfx(
                                 &mut commands,
                                 audio_bank.as_deref_mut(),
@@ -2405,8 +2410,7 @@ fn shell_button_system(
                             y,
                             &all_weapons,
                         ) {
-                            let fit_wav =
-                                ["fit0.wav", "fit1.wav", "fit2.wav"][((x + y) as usize) % 3];
+                            let fit_wav = fit_sound(now_secs);
                             play_shell_sfx(
                                 &mut commands,
                                 audio_bank.as_deref_mut(),
@@ -2460,7 +2464,7 @@ fn shell_button_system(
                             audio_assets.as_deref_mut(),
                             vfs.provider.as_ref(),
                             now_secs,
-                            "fit0.wav",
+                            fit_sound(now_secs),
                             0.85,
                         );
                         shell.status_message = Some(format!("Mounted {} in {bname}", wp.name));
@@ -2667,7 +2671,10 @@ fn shell_button_system(
                         PartDrop::Mounted(bay) => {
                             shell.garage.active_space_idx = bay;
                             let space = &grid.spaces[bay].name;
-                            ("fit0.wav", format!("Mounted {} in {space}", wp.name))
+                            (
+                                fit_sound(now_secs),
+                                format!("Mounted {} in {space}", wp.name),
+                            )
                         }
                         PartDrop::Removed => ("listclick.wav", format!("Removed {}", wp.name)),
                         PartDrop::NoFit => {
@@ -4032,7 +4039,7 @@ fn shell_net_and_art_poll_system(
                 "magnet": sim.session.player_magnet(),
                 "wheels": player.wire_wheels(),
                 "regen": player.is_regenerating().then_some(true),
-                "touched": sim.session.potato_touch(),
+                "touched": sim.session.touched(),
                 "bots": bots,
             });
             net.send_ws_json(pkt.to_string());
@@ -4325,6 +4332,9 @@ fn handle_ws_packet(
             let now_ms = (elapsed_secs * 1000.0) as u64;
             let rtt = now_ms.saturating_sub(sent_ms).min(9999) as u32;
             net.last_rtt_ms = rtt;
+            if let Some(sim) = active_sim {
+                sim.session.set_local_ping_ms(rtt);
+            }
             if let Some(my_id) = net.local_peer_id
                 && let Some(me) = net.peers.iter_mut().find(|p| p.peer_id == my_id)
             {
@@ -4504,6 +4514,7 @@ fn handle_ws_packet(
                         && let Some(lp) = net.peers.iter_mut().find(|x| x.peer_id == pid)
                     {
                         lp.ping_ms = pm as u32;
+                        sim.session.set_ping_ms(pid, pm as u32);
                     }
                     let steer = p.get("steer").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
                     let flags = p.get("flags").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
@@ -4536,7 +4547,7 @@ fn handle_ws_packet(
                     let regen = p.get("regen").and_then(|b| b.as_bool());
                     sim.session.set_remote_regen(pid, regen == Some(true));
                     if let Some(id) = p.get("touched").and_then(|x| x.as_u64()) {
-                        sim.session.remote_potato_touch(pid, id as u32);
+                        sim.session.remote_touch(pid, id as u32);
                     }
                     if !net.is_host()
                         && let Some(bots) =

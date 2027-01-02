@@ -220,7 +220,7 @@ fn run(level: &str, expected: &[&[usize]], announcement: usize, commit: usize, w
             assert_eq!(rt.globals[12], 3);
             assert_eq!(
                 kills,
-                [(5102, 2, Some(1)), (5222, 3, Some(1)), (5342, 4, Some(1))]
+                [(5102, 2, Some(1)), (5222, 3, Some(1)), (5343, 4, Some(1))]
             );
         }
         "t05" => {
@@ -269,8 +269,8 @@ fn wave129_training_racers() {
     run(
         "a02",
         &[&[1], &[2], &[3], &[4], &[5], &[]],
-        5726,
-        5966,
+        5727,
+        5967,
         true,
     )
 }

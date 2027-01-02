@@ -105,6 +105,11 @@ impl ShellState {
         {
             return None;
         }
+        // The film after the last mission leads to no shop, and playing it again must not pay
+        // twice (shell 0x1000ef65).
+        if done + 1 == i82_sim::catalog::TRIP_MISSIONS.len() {
+            return None;
+        }
         let before = self.trip_launch_cash(&self.active_level);
         self.trip_cash = session.trip_cash();
         let vdf = session.last_car_file().to_ascii_lowercase();

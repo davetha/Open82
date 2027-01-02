@@ -555,6 +555,46 @@ pub(super) fn refresh_goto_path(bot: &mut VehicleState, goal: Option<Vec3>, worl
     drop_reached(bot);
 }
 
+/// 0x1001be40 for a script's path point: searched once, on open ground only. False on a nav mesh.
+pub(super) fn refresh_lane_path(bot: &mut VehicleState, goal: Vec3, world: &SimWorld) -> bool {
+    if nav_triangle(world, bot.position, bot.bot_nav_triangle).is_some() {
+        return false;
+    }
+    // The timer is idle here. It marks a route whose first point is still ahead.
+    const FRESH: f32 = 99.;
+    if bot.bot_path.last() != Some(&goal) {
+        bot.bot_path = crate::road_route::lanes(world, bot.position, goal);
+        if bot.bot_path.is_empty() {
+            bot.bot_path.push(goal);
+        }
+        bot.bot_path_timer = FRESH;
+    }
+    let fresh = bot.bot_path_timer == FRESH;
+    // 0x10019f60: the first point counts within 27 m, a later one once it lies abeam.
+    let at = bot.position.with_y(0.);
+    let done = bot
+        .bot_path
+        .windows(2)
+        .enumerate()
+        .take_while(|(i, w)| {
+            let a = w[0].with_y(0.);
+            if fresh && *i == 0 {
+                return a.distance_squared(at) < 725.;
+            }
+            let (along, off) = (
+                (w[1].with_y(0.) - a).normalize_or_zero(),
+                (at - a).normalize_or_zero(),
+            );
+            along.dot(off) > -0.1
+        })
+        .count();
+    if done > 0 {
+        bot.bot_path.drain(..done);
+        bot.bot_path_timer = 0.;
+    }
+    true
+}
+
 // Some nav meshes lead through solid walls (the m03 shops). Cut those links for racing.
 pub(crate) fn race_nav(world: &SimWorld) -> Option<i82_formats::aim::AimNavMesh> {
     let mut nav = world.nav_mesh.clone()?;

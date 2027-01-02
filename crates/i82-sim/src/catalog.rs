@@ -405,7 +405,9 @@ pub fn parse_igames_cfg_bytes(bytes: &[u8]) -> Vec<InstantPresetEntry> {
             .max(hdr_max_players)
             .clamp(2, 8);
         let condition_limit = u32::from_le_bytes([tail[9], tail[10], tail[11], tail[12]]);
-        let time_limit_min = u32::from_le_bytes([tail[13], tail[14], tail[15], tail[16]]);
+        // Shell 0x1007fae0: a switch, then the minutes.
+        let minutes = u32::from_le_bytes([tail[20], tail[21], tail[22], tail[23]]);
+        let time_limit_min = if tail[19] != 0 { minutes } else { 0 };
         let arena_raw = decode_cstr(&tail[47..]).to_ascii_lowercase();
         let arena = arena_raw.trim_end_matches(".msa").to_string();
         if !name.is_empty() && !arena.is_empty() {
@@ -416,7 +418,8 @@ pub fn parse_igames_cfg_bytes(bytes: &[u8]) -> Vec<InstantPresetEntry> {
                 arena,
                 mode,
                 max_players,
-                ai_bots: max_players.saturating_sub(1),
+                // Everyone in the list plays, next to the player (shell 0x10021a31).
+                ai_bots: max_players,
                 condition_limit,
                 time_limit_min,
                 ais_file: format!("ais{idx:02}.cfg"),

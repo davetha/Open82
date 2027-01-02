@@ -644,7 +644,6 @@ pub struct ActiveSim {
     /// Lap and next checkpoint of the player.
     pub prev_race_gate: Option<(u32, usize)>,
     pub prev_contacts: Option<std::collections::BTreeSet<u32>>,
-    pub prev_in_regen_area: bool,
     pub prev_player_ignition: Option<(u32, bool, f32)>,
     pub prev_player_siren_active: bool,
     pub cranking_active: bool,
@@ -3707,7 +3706,6 @@ pub fn spawn_playable_arena(
             prev_in_water: false,
             prev_race_gate: None,
             prev_contacts: None,
-            prev_in_regen_area: false,
             prev_player_ignition: init_player_ignition,
             prev_player_siren_active: init_player_siren_active,
             cranking_active: false,
@@ -6605,27 +6603,6 @@ pub fn step_simulation_system(
         sim_res.prev_contacts = contacts;
     }
 
-    // Retail DLL 0x100a060b / 0x100a0629..0x100a0694: Regen Area activates only in multiplayer
-    // for living local vehicles or on-foot players and plays `regen.wav` once on entry.
-    let now_in_regen_area = if sim_res.session.player_control == ControlMode::OnFoot {
-        sim_res.session.pedestrian.health > 0.0
-            && sim_res
-                .session
-                .world
-                .is_on_regen_pad(sim_res.session.pedestrian.position)
-    } else if let Some(pidx) = sim_res.session.player_vehicle_index() {
-        let pv = &sim_res.session.vehicles[pidx];
-        !pv.destroyed && sim_res.session.world.is_on_regen_pad(pv.position)
-    } else {
-        false
-    };
-    let play_regen_entry = should_play_regen_entry_wav(
-        sim_res.session.mission_runtime.is_none(),
-        sim_res.prev_in_regen_area,
-        now_in_regen_area,
-    );
-    sim_res.prev_in_regen_area = now_in_regen_area;
-
     // File, volume, speed.
     let mut env_periodic_wavs: Vec<(String, f32, f32)> = Vec::new();
     {
@@ -6988,7 +6965,9 @@ pub fn step_simulation_system(
                 queue_wasm_one_shot(bank, wav, 0.54, now_secs, 0.20);
             }
             if let Some(wav) = ignition_transition_wav.as_deref() {
-                queue_wasm_one_shot(bank, wav, 0.56, now_secs, 0.30);
+                // 0x1007c7ff: as loud as the running engine.
+                let vol = i82_audio::RETAIL_ENGINE_BASE_VOL * 0.65;
+                queue_wasm_one_shot(bank, wav, vol, now_secs, 0.30);
             }
             if prev_mode != sim_res.session.player_control && !was_dead {
                 // Retail DLL 0x10056d48/0x10069c1d (CAR +75c = pintocar.wav on exit) &
@@ -6999,9 +6978,6 @@ pub fn step_simulation_system(
                     "poutocar.wav"
                 };
                 queue_wasm_one_shot(bank, wav, 0.52, now_secs, 0.15);
-            }
-            if play_regen_entry {
-                queue_wasm_one_shot(bank, "regen.wav", 0.56, now_secs, 0.25);
             }
             if sim_res.session.player_control == ControlMode::OnFoot
                 && sim_res.session.pedestrian.grounded
@@ -7292,7 +7268,8 @@ pub fn step_simulation_system(
                 vfs.provider.as_ref(),
                 assets,
                 wav,
-                0.76,
+                // 0x1007c7ff: as loud as the running engine.
+                i82_audio::RETAIL_ENGINE_BASE_VOL,
                 now_secs,
                 0.30,
             );
@@ -7314,18 +7291,6 @@ pub fn step_simulation_system(
                 0.75,
                 now_secs,
                 0.15,
-            );
-        }
-        if play_regen_entry {
-            play_one_shot(
-                &mut commands,
-                bank,
-                vfs.provider.as_ref(),
-                assets,
-                "regen.wav",
-                0.70,
-                now_secs,
-                0.25,
             );
         }
         if sim_res.session.player_control == ControlMode::OnFoot
@@ -9084,22 +9049,10 @@ pub fn sync_cockpit_lamps_system(
             let blips: Vec<(f32, f32, [u8; 3], Option<[u8; 3]>)> = (snap.radar_blips.iter())
                 .filter(|b| b.on_scope && fade > 0.02)
                 .map(|b| {
-                    let rgb = |kind| match kind {
-                        i82_sim::RadarBlipKind::Ally => [64, 155, 255],
-                        i82_sim::RadarBlipKind::EmptyCar => [64, 232, 92],
-                        i82_sim::RadarBlipKind::TroutBlue => [50, 140, 255],
-                        i82_sim::RadarBlipKind::TroutRed => [255, 58, 48],
-                        i82_sim::RadarBlipKind::TroutGold => [255, 212, 40],
-                        i82_sim::RadarBlipKind::TroutGrey => [205, 210, 218],
-                        i82_sim::RadarBlipKind::HotPotato => [255, 160, 28],
-                        i82_sim::RadarBlipKind::RaceCheckpoint => [255, 240, 48],
-                        i82_sim::RadarBlipKind::MissionBeacon => [90, 255, 150],
-                        i82_sim::RadarBlipKind::Enemy => [255, 52, 42],
-                    };
-                    let flag = (b.flagged && blink).then(|| rgb(b.cargo.unwrap_or(b.kind)));
+                    let flag = (b.flagged && blink).then(|| b.cargo.unwrap_or(b.kind).rgb());
                     let frame =
                         (flag.or(b.targeted.then_some([255, 255, 0]))).filter(|_| fade > 0.9);
-                    (b.rel_x, b.rel_z, rgb(b.kind), frame)
+                    (b.rel_x, b.rel_z, b.kind.rgb(), frame)
                 })
                 .collect();
             let beam = snap.engine_running || snap.engine_state_age_sec < 0.5;
@@ -17903,12 +17856,6 @@ mod wasm_entry {
     }
 }
 
-/// Retail DLL 0x100a060b / 0x100a0629..0x100a0694: Regen Area activates only in multiplayer
-/// and plays `regen.wav` once on rising-edge entry (no periodic loop, no solo trigger).
-fn should_play_regen_entry_wav(mp_active: bool, prev_in_regen: bool, now_in_regen: bool) -> bool {
-    mp_active && now_in_regen && !prev_in_regen
-}
-
 /// Retail horn / police siren toggle cue shared across native and WASM audio paths.
 fn resolve_horn_or_siren_wav(is_cop: bool, siren_active: bool) -> &'static str {
     if is_cop {
@@ -21534,15 +21481,6 @@ Vehicle_Data {
         assert_eq!(resolve_horn_or_siren_wav(false, true), "vhorn4xx.wav");
         assert_eq!(resolve_horn_or_siren_wav(true, true), "sirenon.wav");
         assert_eq!(resolve_horn_or_siren_wav(true, false), "sirenoff.wav");
-    }
-
-    #[test]
-    fn wave108_regen_entry_wav_requires_mp_and_rising_edge() {
-        assert!(!should_play_regen_entry_wav(false, false, true));
-        assert!(should_play_regen_entry_wav(true, false, true));
-        assert!(!should_play_regen_entry_wav(true, true, true));
-        assert!(!should_play_regen_entry_wav(true, true, false));
-        assert!(!should_play_regen_entry_wav(true, false, false));
     }
 
     #[test]

@@ -246,6 +246,12 @@ pub struct ModeRuntime {
     /// The car this guest last touched while one of the two held the potato, and when.
     #[serde(skip)]
     pub(crate) potato_touch: Option<(u32, f64)>,
+    /// The team whose trout base this guest's car last touched, and when.
+    #[serde(skip)]
+    pub(crate) base_touch: Option<(i32, f64)>,
+    /// Bases other machines saw their own car touch: `(car, team of the base)`.
+    #[serde(skip)]
+    pub(crate) reported_bases: Vec<(u32, i32)>,
     /// Cars of other players, and since when a dead carrier waits for word of who killed it.
     #[serde(skip)]
     pub(crate) remote_cars: Vec<u32>,
@@ -797,6 +803,8 @@ impl ModeRuntime {
             result: None,
             remote_fuse: false,
             potato_touch: None,
+            base_touch: None,
+            reported_bases: Vec::new(),
             remote_cars: Vec::new(),
             dead_carriers: BTreeMap::new(),
         }
@@ -1232,6 +1240,13 @@ impl ModeRuntime {
             .map(|(id, _)| id)
     }
 
+    /// The team of `base_touch`, for three seconds: a line can be quiet that long.
+    pub(crate) fn fresh_base_touch(&self) -> Option<i32> {
+        self.base_touch
+            .filter(|(_, at)| self.match_ticks - at < 3. * Self::TICKS_PER_SECOND)
+            .map(|(team, _)| team)
+    }
+
     pub(crate) fn localized_collision(
         &mut self,
         a_id: u32,
@@ -1592,6 +1607,11 @@ impl ModeRuntime {
         events: &mut Vec<SimEvent>,
     ) {
         self.note_dead_carriers(roster);
+        // 0x10078100: every machine decides about its own car, so a quiet line costs no trout.
+        let reported = std::mem::take(&mut self.reported_bases);
+        let reaches = |v: Actor<'_>, base: &TroutZone| {
+            v.touches(base) || reported.contains(&(v.car.id, base.team))
+        };
         let (dead, now) = (&self.dead_carriers, self.match_ticks);
         let mut carried_by_team: Vec<(u32, usize)> = Vec::new();
         for (ti, trout) in self.trouts.iter_mut().enumerate() {
@@ -1647,7 +1667,10 @@ impl ModeRuntime {
                 if !v.active() || v.team() < 1 || v.team() == trout.team {
                     continue;
                 }
-                if v.touches(base) {
+                if reaches(v, base) {
+                    if v.car.id == 1 {
+                        self.base_touch = Some((base.team, now));
+                    }
                     trout.carrier_vehicle_id = Some(v.car.id);
                     trout.position = v.mount();
                     trout.at_home = false;
@@ -1680,7 +1703,7 @@ impl ModeRuntime {
                 continue;
             };
             let own_base = world.trout_zones.iter().find(|z| z.team == carrier.team());
-            if own_base.is_some_and(|base| carrier.touches(base)) {
+            if let Some(base) = own_base.filter(|base| reaches(carrier, base)) {
                 let own_trout_home = self
                     .trouts
                     .iter()
@@ -1688,6 +1711,9 @@ impl ModeRuntime {
                     .is_some_and(|t| t.at_home);
                 if !own_trout_home {
                     continue;
+                }
+                if cid == 1 {
+                    self.base_touch = Some((base.team, now));
                 }
                 let scored_team = self.trouts[ti].team;
                 // The catch callback retires the flag at 0x100782f9.

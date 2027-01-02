@@ -154,6 +154,22 @@ pub enum RadarBlipKind {
     MissionBeacon,
 }
 
+impl RadarBlipKind {
+    /// The first five are the original's palette at 0x1026d798.
+    pub fn rgb(self) -> [u8; 3] {
+        match self {
+            Self::EmptyCar => [0x00, 0xbf, 0x00],
+            Self::Ally | Self::TroutBlue => [0x2f, 0x2f, 0xff],
+            Self::Enemy | Self::TroutRed => [0xef, 0x00, 0x00],
+            Self::TroutGold => [0xef, 0xd7, 0x00],
+            Self::TroutGrey => [0xaf, 0xaf, 0xaf],
+            Self::HotPotato => [255, 160, 28],
+            Self::RaceCheckpoint => [255, 240, 48],
+            Self::MissionBeacon => [90, 255, 150],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RadarBlip {
     pub vehicle_id: u32,
@@ -440,6 +456,8 @@ impl RegenRequest {
 
 // Reserved by the MP server. Slots keep their wire ID across host changes.
 const FIRST_BOT_ID: u32 = 1000;
+/// Marks a trout base in `SimSession::touched`, out of the way of every car's number.
+const TOUCHED_BASE: u32 = 0x7f00_0000;
 /// Seconds the cutters' loop outlasts a contact, so that it does not stutter.
 const CUT_NOISE: f32 = 0.1;
 const BOT_PRESETS: [&str; 7] = [
@@ -2245,15 +2263,38 @@ impl SimSession {
         seeking(target, self.lock_seeker, lock.lock_progress)
     }
 
-    /// The car a guest just touched with the potato in play, for the host to decide on.
-    pub fn potato_touch(&self) -> Option<u32> {
-        self.mode_runtime
-            .fresh_potato_touch()
+    /// What a guest just touched: a car with the potato in play, or a trout base as
+    /// `TOUCHED_BASE | team`. The host decides on it.
+    pub fn touched(&self) -> Option<u32> {
+        let mode = &self.mode_runtime;
+        let base = mode
+            .fresh_base_touch()
+            .map(|team| TOUCHED_BASE | team as u32);
+        mode.fresh_potato_touch()
+            .or(base)
             .filter(|_| !self.mp_is_host)
     }
 
+    /// A guest's machine saw its car touch a car or a trout base.
+    pub fn remote_touch(&mut self, vehicle_id: u32, touched: u32) {
+        if touched & TOUCHED_BASE != TOUCHED_BASE {
+            self.remote_potato_touch(vehicle_id, touched);
+            return;
+        }
+        let team = (touched & 0xff) as i32;
+        let base = self.world.trout_zones.iter().find(|z| z.team == team);
+        let car = self.vehicles.iter().find(|v| v.id == vehicle_id);
+        // As far as a car gets while its line is quiet.
+        let near = base
+            .zip(car)
+            .is_some_and(|(b, c)| b.position.distance(c.position) < 150.);
+        if self.mp_is_host && near {
+            self.mode_runtime.reported_bases.push((vehicle_id, team));
+        }
+    }
+
     /// A guest's machine saw its car touch another one. Cars far apart here are a stale report.
-    pub fn remote_potato_touch(&mut self, vehicle_id: u32, touched: u32) {
+    fn remote_potato_touch(&mut self, vehicle_id: u32, touched: u32) {
         let touched = self.from_wire_vid(touched);
         let place = |id| {
             self.vehicles
@@ -3333,15 +3374,15 @@ impl SimSession {
 
     pub fn set_local_ping_ms(&mut self, ping_ms: u32) {
         if let Some(pidx) = self.player_vehicle_index() {
-            let pid = self.vehicles[pidx].id;
-            if let Some(row) = self
-                .mode_runtime
-                .scores
-                .iter_mut()
-                .find(|r| r.vehicle_id == pid)
-            {
-                row.ping_ms = ping_ms;
-            }
+            self.set_ping_ms(self.vehicles[pidx].id, ping_ms);
+        }
+    }
+
+    /// The time a player's messages take, for the score sheet.
+    pub fn set_ping_ms(&mut self, vehicle_id: u32, ping_ms: u32) {
+        let mut rows = self.mode_runtime.scores.iter_mut();
+        if let Some(row) = rows.find(|r| r.vehicle_id == vehicle_id) {
+            row.ping_ms = ping_ms;
         }
     }
 
@@ -5653,7 +5694,21 @@ impl SimSession {
                     let on_way = fixed.is_some_and(|goal| {
                         ai::follow_way(veh, goal, &mut self.routes, &self.world, dt)
                     });
-                    if !on_way {
+                    // 0x1001c180: a goto point off the nav mesh is searched for like any other.
+                    let searched = matches!(
+                        order,
+                        Some((
+                            ActorOrder::Goto(_),
+                            Some(mission::Route::Path {
+                                gait: mission::PathGait::Round(_),
+                                ..
+                            })
+                        ))
+                    ) && veh.spec.locomotion == ChassisLocomotion::Wheeled
+                        && goal
+                            .0
+                            .is_some_and(|goal| ai::refresh_lane_path(veh, goal, &self.world));
+                    if !on_way && !searched {
                         ai::refresh_bot_nav_path(veh, path_goal, roads, &self.world, dt);
                     }
                     let racing = self.mission_runtime.is_none()
@@ -7387,6 +7442,9 @@ impl SimSession {
             .map(|v| v.team)
             .or_else(|| self.mission_runtime.as_ref().and_then(|rt| rt.user_team))
             .unwrap_or(1);
+        let team_play = self.mission_runtime.is_none()
+            && (self.mode_runtime.mode == GameMode::CaptureTheTrout
+                || self.mode_runtime.team_count >= 2);
         let mut radar_blips: Vec<RadarBlip> = self
             .vehicles
             .iter()
@@ -7420,6 +7478,9 @@ impl SimSession {
                     map_uv,
                     kind: if !v.occupied {
                         RadarBlipKind::EmptyCar
+                    } else if team_play && v.team > 0 {
+                        // 0x10080e11: in a team game a dot has its own team's colour.
+                        trout_kind(v.team)
                     } else if p_team != 0 && v.team == p_team {
                         RadarBlipKind::Ally
                     } else {
@@ -8955,9 +9016,16 @@ mod tests {
                 .any(|t| t.team == 2 && t.carrier_vehicle_id == Some(sim.vehicles[0].id)),
             "player should pick up Red team's trout"
         );
-
-        sim.vehicles[0].position = blue_home;
-        sim.step(FIXED_DT, &PlayerCommand::default());
+        // A guest tells the host, who believes a car that may have driven on since.
+        let id = sim.vehicles[0].id;
+        assert_eq!(sim.touched(), Some(TOUCHED_BASE | 2));
+        sim.mp_is_host = true;
+        for (away, score) in [(200., 0), (100., 1)] {
+            sim.vehicles[0].position = blue_home + Vec3::new(away, 30., 0.);
+            sim.remote_touch(id, TOUCHED_BASE | 1);
+            sim.step(FIXED_DT, &PlayerCommand::default());
+            assert_eq!(sim.mode_runtime.team_scores[1], score, "{away} m away");
+        }
         assert_eq!(sim.mode_runtime.team_scores[1], 1);
         assert_eq!(sim.mode_runtime.scores[0].catches, 1);
     }
@@ -9615,7 +9683,7 @@ mod tests {
             |sim: &SimSession| sim.mode_runtime.potato.as_ref().unwrap().carrier_vehicle_id;
         assert!(events.is_empty());
         assert_eq!(holder(&client), Some(1));
-        assert_eq!(client.potato_touch(), Some(101));
+        assert_eq!(client.touched(), Some(101));
         // The host decides: near cars pass it on, a stale report does nothing.
         client.mp_is_host = true;
         client.mode_runtime.remote_fuse = false;

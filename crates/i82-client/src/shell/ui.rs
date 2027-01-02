@@ -17,9 +17,9 @@ use crate::shell::garage::{
 use crate::shell::net::ShellNetClient;
 use crate::shell::state::{
     ALL_GAME_MODES, DropdownId, GraphicsPreset, HOST_BUDGETS, HOST_POTATO_TIMES, HOST_TIMES,
-    IA_SCORES, KEYBIND_LABELS, LOST_AUDIO_PER_PAGE, LOST_WEATHERS, LOW_GRAVITY_FLAG,
-    ONLINE_GAME_MODES, RETAIL_RESTRICT_FLAGS, ShellCatalogRes, ShellScreen, ShellState,
-    TextFieldId, WEIGHT_CLASS_LIMITS, get_keybind, level_title, lost_weather_index,
+    KEYBIND_LABELS, LOST_AUDIO_PER_PAGE, LOST_WEATHERS, LOW_GRAVITY_FLAG, ONLINE_GAME_MODES,
+    RETAIL_RESTRICT_FLAGS, SCORE_LIMITS, ShellCatalogRes, ShellScreen, ShellState, TextFieldId,
+    WEIGHT_CLASS_LIMITS, get_keybind, level_title, lost_weather_index,
 };
 use crate::shell::{room_team_name, team_color_name};
 use crate::{ActiveVfs, RearViewMirrorEnabled};
@@ -8521,13 +8521,13 @@ fn render_dropdown_overlay(
             )
         }
         DropdownId::IaCondition => {
-            let sel = IA_SCORES
+            let sel = SCORE_LIMITS
                 .iter()
                 .position(|&s| s == shell.ia_condition_limit)
                 .unwrap_or(0);
             (
                 "SELECT SCORE LIMIT".to_string(),
-                IA_SCORES
+                SCORE_LIMITS
                     .iter()
                     .map(|&s| {
                         if s == 0 {
@@ -8609,14 +8609,13 @@ fn render_dropdown_overlay(
             )
         }
         DropdownId::HostCondition => {
-            const SCORES: [u32; 8] = [0, 5, 10, 15, 20, 25, 30, 50];
-            let sel = SCORES
+            let sel = SCORE_LIMITS
                 .iter()
                 .position(|&s| s == shell.host_condition_limit)
                 .unwrap_or(0);
             (
                 "SELECT SCORE / LAP LIMIT".to_string(),
-                SCORES
+                SCORE_LIMITS
                     .iter()
                     .map(|&s| {
                         if s == 0 {
@@ -8650,7 +8649,11 @@ fn render_dropdown_overlay(
         }
     };
 
-    let two_cols = if mobile { wide_phone } else { two_cols };
+    let two_cols = if mobile {
+        wide_phone
+    } else {
+        two_cols || options.len() > 10
+    };
     let backdrop = commands
         .spawn((
             ChildOf(parent),

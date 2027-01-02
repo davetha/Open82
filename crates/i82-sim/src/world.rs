@@ -448,6 +448,34 @@ fn add_road(tiles: &mut RoadTiles, road: &i82_formats::ascii::RoadDef, material:
     }
 }
 
+// The right and left edge along a road, seen in drawing direction.
+fn road_edges(road: &i82_formats::ascii::RoadDef) -> Vec<(Vec2, Vec2)> {
+    let half = road.lanes.max(1) as f32 * 2.5;
+    let mut mid: Vec<Vec2> = Vec::new();
+    for segment in &road.segments {
+        match segment {
+            RoadSegment::Straight([a, b]) => mid.extend([a.xz(), b.xz()]),
+            RoadSegment::Curved([a, b, c, d]) => mid.extend((0..=12).map(|i| {
+                let t = i as f32 / 12.;
+                let u = 1. - t;
+                (*a * (u * u * u)
+                    + *b * (3. * u * u * t)
+                    + *c * (3. * u * t * t)
+                    + *d * (t * t * t))
+                    .xz()
+            })),
+        }
+    }
+    mid.dedup_by(|a, b| a.distance_squared(*b) < 0.01);
+    (0..mid.len())
+        .filter_map(|i| {
+            let to = mid[(i + 1).min(mid.len() - 1)] - mid[i.saturating_sub(1)];
+            let side = to.try_normalize()?.perp() * half;
+            Some((mid[i] + side, mid[i] - side))
+        })
+        .collect()
+}
+
 // This is a global config.def token (0x10070028), independent of
 // World_Data in an MSA or the engine tier in a CDF.
 fn configured_gravity(vfs: &dyn VfsProvider) -> f32 {
@@ -720,6 +748,7 @@ pub struct SimWorld {
     texture_materials: Vec<Material>,
     road_tiles: RoadTiles,
     pub(crate) road_cells: HashSet<(i32, i32)>,
+    pub(crate) road_edges: Vec<Vec<(Vec2, Vec2)>>,
     collider_grid: ColliderSpatialGrid,
     pub level_name: String,
     pub description: String,
@@ -1844,6 +1873,7 @@ impl SimWorld {
             entity_audio,
             texture_materials,
             road_cells: road_squares(&road_tiles),
+            road_edges: msa.roads.iter().map(road_edges).collect(),
             road_tiles,
             collider_grid,
             level_name: level_str,
@@ -3786,10 +3816,8 @@ impl SimWorld {
         let ws = rm.world_size.max(64) as f32;
         let px = (pos.x / 4096.0) * ws - rm.offsets[0] as f32;
         let pz = (pos.z / 4096.0) * ws - rm.offsets[1] as f32;
-        let u = (px / 256.0).clamp(0.02, 0.98);
-        // 0x1014a569..0x1014a596: z runs down the picture.
-        let v = (pz / 256.0).clamp(0.02, 0.98);
-        Some([u, v])
+        // 0x1014a569..0x1014a596: z runs down the picture. Off the map goes past 0..1.
+        Some([px / 256.0, pz / 256.0])
     }
 }
 

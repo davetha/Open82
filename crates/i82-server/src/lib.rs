@@ -1772,13 +1772,13 @@ mod tests {
         let presets = state.instant_presets.as_ref();
         assert_eq!(presets.len(), 7, "retail igames.cfg ships 7 presets");
         let expected = [
-            ("Golf Party", "m02", "killfest", 6, 5, 5),
-            ("City Dat Neva Creeps", "m05", "killfest", 4, 3, 6),
-            ("Clown Town", "m06", "killfest", 4, 3, 10),
-            ("Fecal Infraction", "m09", "killfest", 4, 3, 8),
-            ("Bad Area", "m12", "killfest", 6, 5, 6),
-            ("Desert Hills Mall", "m14", "killfest", 5, 4, 10),
-            ("Construction Junction", "m15", "killfest", 5, 4, 8),
+            ("Golf Party", "m02", "killfest", 6, 6, 5),
+            ("City Dat Neva Creeps", "m05", "killfest", 4, 4, 6),
+            ("Clown Town", "m06", "killfest", 4, 4, 10),
+            ("Fecal Infraction", "m09", "killfest", 4, 4, 8),
+            ("Bad Area", "m12", "killfest", 6, 6, 6),
+            ("Desert Hills Mall", "m14", "killfest", 5, 5, 10),
+            ("Construction Junction", "m15", "killfest", 5, 5, 8),
         ];
         for (idx, (p, &(name, arena, mode, max_p, bots, limit))) in
             presets.iter().zip(expected.iter()).enumerate()

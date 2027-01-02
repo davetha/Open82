@@ -1660,6 +1660,7 @@ enum HudImageRole {
     RadarSweep,
     RadarPlayerBlip,
     MapOverlayBg,
+    MapPlayerSpot,
     MapPlayerBlip,
     Reticle,
     LockCorner(usize),
@@ -1779,6 +1780,14 @@ pub fn should_show_reticle(cam_mode: CameraMode, look_yaw_offset: f32, snap: &Hu
 /// map panel (`MAP_FRAME_PX` border around the `256x256` map). Inside `[0, 1]` maps linearly;
 /// outside `[0, 1]` compresses distance `d` asymptotically into the 13 px margin band via
 /// `m * d / (d + m)` while shrinking blip scale from `7.0` down to `4.0` px.
+/// 0x1014accd: off the map the player's arrow is squeezed on each axis by itself.
+fn map_arrow_squeeze(uv: [f32; 2]) -> Vec2 {
+    Vec2::from(uv.map(|t| {
+        let over = (-t).max(t - 1.0).max(0.0) * MAP_OVERLAY_PX;
+        MAP_MARGIN_COMPRESSION_PX / (over + MAP_MARGIN_COMPRESSION_PX)
+    }))
+}
+
 pub fn map_overlay_blip_pos(u: f32, v: f32) -> (f32, f32, f32) {
     let compress = |raw_px: f32| -> (f32, f32) {
         if raw_px < 0.0 {
@@ -2140,12 +2149,26 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         ));
     }
 
+    let spot = commands
+        .spawn((
+            ChildOf(map_marks),
+            HudImageRole::MapPlayerSpot,
+            stretched(),
+            Node {
+                position_type: PositionType::Absolute,
+                width: map_percent(16.0),
+                height: map_percent(16.0),
+                ..default()
+            },
+        ))
+        .id();
     commands.spawn((
-        ChildOf(map_marks),
+        ChildOf(spot),
         HudImageRole::MapPlayerBlip,
         stretched(),
         Node {
-            position_type: PositionType::Absolute,
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
             ..default()
         },
     ));
@@ -5287,18 +5310,23 @@ fn update_driving_hud_images_and_radar(
                     set_image_handle(&mut img_node, h);
                 }
             }
+            HudImageRole::MapPlayerSpot => {
+                if let Some([u, v]) = snap.player_radar_uv {
+                    // 0x1014ab06: 16 px, smaller when the car is off the map.
+                    let (cx, cy, _) = map_overlay_blip_pos(u, v);
+                    set_left(&mut node, map_percent(cx - 8.0));
+                    set_top(&mut node, map_percent(cy - 8.0));
+                    let scale = map_arrow_squeeze([u, v]);
+                    if let Some(mut tf) = maybe_tf
+                        && tf.scale != scale
+                    {
+                        tf.scale = scale;
+                    }
+                }
+            }
             HudImageRole::MapPlayerBlip => {
                 if let Some(h) = &art.user_blip {
                     set_image_handle(&mut img_node, h);
-                }
-                if let Some([u, v]) = snap.player_radar_uv {
-                    // 0x1014ab06: 16 px, smaller when the car is off the map.
-                    let (cx, cy, sz) = map_overlay_blip_pos(u, v);
-                    let sz = sz * 16.0 / 7.0;
-                    set_width(&mut node, map_percent(sz));
-                    set_height(&mut node, map_percent(sz));
-                    set_left(&mut node, map_percent(cx - sz * 0.5));
-                    set_top(&mut node, map_percent(cy - sz * 0.5));
                 }
                 // 0x1014ab06 turns the arrow with the car. Yaw 0 looks along +z, down the map.
                 if let Some(mut tf) = maybe_tf {
@@ -5747,19 +5775,8 @@ pub fn radar_fade(snap: &HudSnapshot) -> f32 {
 }
 
 fn blip_color(kind: RadarBlipKind) -> BackgroundColor {
-    match kind {
-        RadarBlipKind::Enemy => BackgroundColor(Color::srgb(0.98, 0.20, 0.16)),
-        RadarBlipKind::Ally => BackgroundColor(Color::srgb(0.20, 0.62, 1.0)),
-        // Retail manual: neutral/empty cars appear green on radar
-        RadarBlipKind::EmptyCar => BackgroundColor(Color::srgb(0.24, 0.90, 0.36)),
-        RadarBlipKind::TroutBlue => BackgroundColor(Color::srgb(0.20, 0.78, 1.0)),
-        RadarBlipKind::TroutRed => BackgroundColor(Color::srgb(1.0, 0.25, 0.25)),
-        RadarBlipKind::TroutGold => BackgroundColor(Color::srgb(1.0, 0.82, 0.14)),
-        RadarBlipKind::TroutGrey => BackgroundColor(Color::srgb(0.75, 0.78, 0.82)),
-        RadarBlipKind::HotPotato => BackgroundColor(Color::srgb(1.0, 0.85, 0.12)),
-        RadarBlipKind::RaceCheckpoint => BackgroundColor(Color::srgb(1.0, 0.96, 0.25)),
-        RadarBlipKind::MissionBeacon => BackgroundColor(Color::srgb(0.35, 1.0, 0.58)),
-    }
+    let [r, g, b] = kind.rgb();
+    BackgroundColor(Color::srgb_u8(r, g, b))
 }
 
 /// Retail DLL 0x100bdfb1..0x100be0c3 + 0x1017ecf0 -> 0x1017ce60:
@@ -5858,6 +5875,11 @@ mod tests {
         assert!(ox_near > 280.0 && ox_near < 293.0);
         assert!(ox_far > ox_near && ox_far < 293.0);
         assert!(sz_far < sz_near && sz_far >= 4.0);
+
+        // Beside the map the arrow keeps its full height.
+        assert_eq!(map_arrow_squeeze([0.5, 0.5]), Vec2::ONE);
+        let beside = map_arrow_squeeze([-44.315 / 256.0, 0.6]);
+        assert!((beside.x - 0.227).abs() < 0.001 && beside.y == 1.0);
     }
 
     #[test]

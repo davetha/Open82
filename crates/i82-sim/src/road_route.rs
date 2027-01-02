@@ -11,7 +11,7 @@ const CELL: f32 = 16.;
 
 // 0x100054d0: off the nav mesh, a goto order searches a 16 m grid. Roads are
 // nearly free (0x100027a0) and the estimate is in metres, so it hugs them.
-pub(super) fn find(world: &SimWorld, from: Vec3, goal: Vec3) -> Vec<Vec3> {
+fn search(world: &SimWorld, from: Vec3, goal: Vec3) -> Vec<(i32, i32)> {
     let point = |(x, z): (i32, i32)| Vec2::new(x as f32, z as f32) * CELL;
     let estimate = |c| {
         let d = (point(c) - goal.xz()).abs();
@@ -37,20 +37,7 @@ pub(super) fn find(world: &SimWorld, from: Vec3, goal: Vec3) -> Vec<Vec3> {
                 cells.push(previous);
             }
             cells.reverse();
-            // Keep only the corners. The exact goal replaces the last cell.
-            let mut path: Vec<Vec3> = cells
-                .windows(3)
-                .filter(|w| {
-                    (w[1].0 - w[0].0, w[1].1 - w[0].1) != (w[2].0 - w[1].0, w[2].1 - w[1].1)
-                })
-                .map(|w| {
-                    let p = point(w[1]);
-                    let at = Vec3::new(p.x, from.y, p.y);
-                    at.with_y(world.sample_ground(at).height)
-                })
-                .collect();
-            path.push(goal);
-            return path;
+            return cells;
         }
         expanded += 1;
         if expanded > 20_000 {
@@ -86,6 +73,107 @@ pub(super) fn find(world: &SimWorld, from: Vec3, goal: Vec3) -> Vec<Vec3> {
             }
         }
     }
-    // No route: the caller drives straight at the goal.
     Vec::new()
+}
+
+/// The corners of the route, then the goal. Empty without a route: the caller drives straight.
+pub(super) fn find(world: &SimWorld, from: Vec3, goal: Vec3) -> Vec<Vec3> {
+    let cells = search(world, from, goal);
+    if cells.is_empty() {
+        return Vec::new();
+    }
+    let corners = cells
+        .windows(3)
+        .filter(|w| (w[1].0 - w[0].0, w[1].1 - w[0].1) != (w[2].0 - w[1].0, w[2].1 - w[1].1))
+        .map(|w| Vec2::new(w[1].0 as f32, w[1].1 as f32) * CELL);
+    on_ground(world, corners, from.y, goal)
+}
+
+fn on_ground(
+    world: &SimWorld,
+    points: impl Iterator<Item = Vec2>,
+    y: f32,
+    goal: Vec3,
+) -> Vec<Vec3> {
+    points
+        .map(|p| {
+            let at = Vec3::new(p.x, y, p.y);
+            at.with_y(world.sample_ground(at).height)
+        })
+        .chain([goal])
+        .collect()
+}
+
+/// The route of a scripted goto: tile middles, and the right-hand lane where it follows a road.
+pub(super) fn lanes(world: &SimWorld, from: Vec3, goal: Vec3) -> Vec<Vec3> {
+    let cells = search(world, from, goal);
+    let (Some(&first), last) = (cells.first(), cells.len().saturating_sub(1)) else {
+        return Vec::new();
+    };
+    let road = |c: (i32, i32)| world.road_cells.contains(&c);
+    let middle = |c: (i32, i32)| (Vec2::new(c.0 as f32, c.1 as f32) + 0.5) * CELL;
+    // 0x10003990 walks back from the goal and keeps a tile where direction or ground changes.
+    let mut points = Vec::new();
+    let mut kept = None;
+    for i in (1..=last).rev() {
+        let (c, before) = (cells[i], cells[i - 1]);
+        let step = ((before.0 - c.0, before.1 - c.1), road(c));
+        if kept != Some(step) || road(c) != road(before) {
+            let shift = if i == last { CELL * 0.5 } else { 0. };
+            points.push((middle(c) - shift, road(c)));
+        }
+        kept = Some(step);
+    }
+    points.push((middle(first), road(first)));
+    points.reverse();
+
+    // 0x100a7e20 measures from the left edge.
+    let nearest = |p: Vec2| {
+        world
+            .road_edges
+            .iter()
+            .enumerate()
+            .flat_map(|(r, edges)| edges.iter().enumerate().map(move |(i, e)| ((r, i), e.1)))
+            .min_by(|a, b| a.1.distance_squared(p).total_cmp(&b.1.distance_squared(p)))
+            .map(|(at, _)| at)
+    };
+    // 0x10004000: of a run on one road only the ends count.
+    let mut ends = Vec::new();
+    let mut i = 0;
+    while let Some(&(p, on_road)) = points.get(i) {
+        ends.push((p, on_road));
+        i += 1;
+        if !on_road || !points.get(i).is_some_and(|n| n.1) {
+            continue;
+        }
+        let run = points[i..].iter().take_while(|n| n.1).count();
+        let start = nearest(p).map(|a| a.0);
+        let end = (i + 1..i + run)
+            .rev()
+            .find(|&k| nearest(points[k].0).map(|a| a.0) == start)
+            .unwrap_or(i);
+        ends.push(points[end]);
+        i = end + 1;
+    }
+    // 0x10004810: between two ends on one road, a quarter of the way in from the right-hand edge.
+    let mut route = Vec::new();
+    let mut i = 0;
+    while let Some(&(p, on_road)) = ends.get(i) {
+        let next = ends.get(i + 1).filter(|n| on_road && n.1);
+        let pair = next.and_then(|n| nearest(p).zip(nearest(n.0)));
+        let Some(((r, a), (_, b))) = pair.filter(|(a, b)| a.0 == b.0) else {
+            route.push(p);
+            i += 1;
+            continue;
+        };
+        let edges = &world.road_edges[r][a.min(b)..=a.max(b)];
+        if b > a {
+            route.extend(edges.iter().map(|&(right, left)| right.lerp(left, 0.24)));
+        } else {
+            let back = edges.iter().rev();
+            route.extend(back.map(|&(right, left)| left.lerp(right, 0.24)));
+        }
+        i += 2;
+    }
+    on_ground(world, route.into_iter(), from.y, goal)
 }
