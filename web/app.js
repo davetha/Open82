@@ -1,5 +1,5 @@
 // Bumping this makes browsers that cached an older build fetch the new one.
-import init, * as wasm from "./pkg/i82_client.js?v=322";
+import init, * as wasm from "./pkg/i82_client.js?v=323";
 
 const canvas = document.getElementById("i82-canvas");
 const splash = document.getElementById("boot-splash");
@@ -434,14 +434,14 @@ function stopCreditsAudio() {
   } catch {}
 }
 
-function playCreditsWav(volume = 0.65) {
+function playCreditsWav(volume = 0.65, wav = "credits.wav") {
   stopCreditsAudio();
   const ctx = webAudio.ctx;
-  if (!ctx || ctx.state !== "running" || webAudio.missing.has("credits.wav")) return;
-  const buf = webAudio.buffers.get("credits.wav");
+  if (!ctx || ctx.state !== "running" || webAudio.missing.has(wav)) return;
+  const buf = webAudio.buffers.get(wav);
   if (!buf) {
-    loadWavBuffer("credits.wav").then((b) => {
-      if (b && !webAudio.creditsCancelled) playCreditsWav(volume);
+    loadWavBuffer(wav).then((b) => {
+      if (b && !webAudio.creditsCancelled) playCreditsWav(volume, wav);
     });
     return;
   }
@@ -609,6 +609,11 @@ function syncMusicTrack(trackNum, pausedOrMuted, musicVol = 0.35) {
   }
   const num = String(trackNum).padStart(2, "0");
   if (webAudio.currentTrack !== trackNum || !webAudio.musicEl) {
+    // The menu's soundtrack and the level's music each go on where they were.
+    const resumeAt = webAudio.parkedMusic?.track === trackNum ? webAudio.parkedMusic.time : 0;
+    if (webAudio.musicEl && webAudio.currentTrack) {
+      webAudio.parkedMusic = { track: webAudio.currentTrack, time: webAudio.musicEl.currentTime };
+    }
     webAudio.currentTrack = trackNum;
     if (webAudio.musicEl) webAudio.musicEl.pause();
     if (webAudio.musicObjectUrl) {
@@ -645,6 +650,7 @@ function syncMusicTrack(trackNum, pausedOrMuted, musicVol = 0.35) {
       }
     };
     webAudio.musicEl.src = src;
+    webAudio.musicEl.currentTime = resumeAt;
   }
   webAudio.musicEl.volume = Math.max(0, Math.min(1, Number(musicVol) || 0.35));
   if (webAudio.ctx?.state === "running" && webAudio.musicEl.paused) {
@@ -715,9 +721,9 @@ function tickAudioFrame() {
           continue;
         }
         if (!audioRunning || muted) continue;
-        if (ev?.wav && ev.wav.toLowerCase() === "credits.wav") {
+        if (ev?.wav && /^(credits|end)\.wav$/i.test(ev.wav)) {
           webAudio.creditsCancelled = false;
-          playCreditsWav(ev.vol ?? 0.65);
+          playCreditsWav(ev.vol ?? 0.65, ev.wav.toLowerCase());
           continue;
         }
         const isUiSfx = ev?.wav === "btover.wav" || ev?.wav === "btclick.wav" || ev?.wav === "listclick.wav" || ev?.wav === "notfit.wav" || /^fit[0-2]\.wav$/i.test(ev?.wav || "");
@@ -1500,7 +1506,7 @@ async function main() {
     // Yield one animation frame so the GPU probe + wasm_init breadcrumb paints before WASM compiles.
     await new Promise((resolve) => requestAnimationFrame(resolve));
     const wasmExports = await init({
-      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=322", import.meta.url)),
+      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=323", import.meta.url)),
     });
     window.__open82WasmExports = wasmExports;
     dbgLog("wasm_ready");
