@@ -1749,6 +1749,36 @@ impl MissionRuntime {
             .or_else(|| self.drive_order(&v.driver_name))
     }
 
+    /// Everything somebody has the order to attack.
+    pub(crate) fn attacked(&self) -> impl Iterator<Item = &str> {
+        self.actor_orders.values().filter_map(|o| match o {
+            ActorOrder::Attack(name) => Some(name.as_str()),
+            _ => None,
+        })
+    }
+
+    /// The point this far ahead on a path, for a driver on the way to point `index`.
+    pub(crate) fn along_path(
+        &self,
+        path: usize,
+        index: usize,
+        from: Vec3,
+        mut ahead: f32,
+    ) -> Option<Vec3> {
+        let points = self.script.paths.get(path)?.points.get(index..)?;
+        let mut last = from.with_y(0.);
+        for p in points {
+            let next = Vec3::from_array(*p).with_y(0.);
+            let length = next.distance(last);
+            if length > ahead {
+                return Some(last + (next - last) / length * ahead);
+            }
+            ahead -= length;
+            last = next;
+        }
+        (!points.is_empty()).then_some(last)
+    }
+
     pub(crate) fn path_target(&self, v: &VehicleState, world: &SimWorld) -> Option<&str> {
         let (ActorOrder::Goto(_), Some(Route::Path { path, intent, .. })) =
             self.vehicle_order(v)?

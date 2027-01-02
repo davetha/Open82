@@ -923,6 +923,70 @@ fn wave322_a_wrecked_map_car_comes_back_to_its_place() {
 
 #[test]
 #[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave326_a_map_car_is_never_on_the_map_twice() {
+    let Some(mut sim) = load_test_session_mode("m02", GameMode::KillFest, false) else {
+        return;
+    };
+    let run = |sim: &mut crate::SimSession, seconds: usize| {
+        for _ in 0..80 * seconds {
+            sim.step(FIXED_DT, &PlayerCommand::default());
+        }
+    };
+    let copies = |sim: &crate::SimSession, mark| {
+        (sim.vehicles.iter())
+            .filter(|v| !v.mission_hidden && v.map_car == Some(mark))
+            .count()
+    };
+    run(&mut sim, 1);
+    let n = (sim.vehicles.iter())
+        .position(|v| v.map_car.is_some())
+        .unwrap();
+    let mark = sim.vehicles[n].map_car.unwrap();
+    sim.take_chassis(n);
+    sim.player_control = crate::ControlMode::InVehicle(sim.vehicles[0].id);
+    assert_eq!(sim.vehicles[0].map_car, Some(mark));
+    // The car left behind is wrecked and cleared away: no second cart while this one drives.
+    sim.vehicles[n].destroyed = true;
+    run(&mut sim, 40);
+    assert!(sim.vehicles[n].mission_hidden);
+    assert_eq!(copies(&sim, mark), 1);
+    // The cart is lost with its driver: the map gets its cart back, the driver another car.
+    let id = sim.vehicles[0].id;
+    sim.cheat_destroy(id, Some(id), false);
+    sim.respawn_requested = true;
+    sim.mp_auto_respawn = true;
+    run(&mut sim, 60);
+    run(&mut sim, 60);
+    assert!(!sim.vehicles[0].destroyed && sim.vehicles[0].map_car.is_none());
+    assert_eq!(copies(&sim, mark), 1);
+    assert!(!sim.vehicles[n].mission_hidden);
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave326_the_creepers_shoot_at_the_trailer() {
+    let Some(mut sim) = load_test_session_mode("t04", GameMode::KillFest, true) else {
+        return;
+    };
+    let trailer = |sim: &crate::SimSession| {
+        let named = |b: &&crate::world::BreakableProp| b.name.eq_ignore_ascii_case("trailer");
+        let b = sim.world.breakables.iter().find(named).unwrap();
+        (b.center, b.hp, b.broken)
+    };
+    let (at, whole, _) = trailer(&sim);
+    let mut nearest = f32::INFINITY;
+    for _ in 0..80 * 150 {
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        for v in sim.vehicles.iter().filter(|v| !v.is_player) {
+            nearest = nearest.min(v.position.distance(at));
+        }
+    }
+    assert!(nearest < 60., "{nearest}");
+    assert!(trailer(&sim).1 < whole);
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave322_shooting_a_walking_thief_far_away_still_saves_the_trout() {
     let Some(mut sim) = guest_match(GameMode::CaptureTheTrout) else {
         return;

@@ -5206,10 +5206,14 @@ fn spawn_part_info(
     }
 }
 
+const LOST_PAINT: &str = "LOST FEATURE";
+
 /// Own pictures go by their file name, the ones of the game by number.
 fn paint_label(i: usize, (paint, source): (&str, &str)) -> String {
     if source == "PAINT FOLDER" {
         paint.to_string()
+    } else if source == LOST_PAINT {
+        "Delirium [LOST]".to_string()
     } else {
         format!("Paint {}", i + 1)
     }
@@ -5235,28 +5239,32 @@ fn render_repaint_screen(
         .unwrap_or("Stock Factory Paint");
     // Most files of the disc's paint folder are copies of the stock paints.
     let mut seen = std::collections::HashMap::new();
-    let entries: Vec<(&str, &str)> = car
-        .paints
-        .iter()
-        .map(|p| (p.as_str(), "STOCK"))
-        .chain(
-            car.custom_paints
-                .iter()
-                .map(|p| (p.as_str(), "PAINT FOLDER")),
-        )
-        .chain(
-            catalog
-                .own_paints
-                .iter()
-                .filter(|p| p.get(..3) == car.vdf.get(..3) && !car.custom_paints.contains(p))
-                .map(|p| (p.as_str(), "PAINT FOLDER")),
-        )
-        .filter(|(paint, _)| {
-            art.ensure(paint, vfs, images);
-            art.pixels(paint)
-                .is_none_or(|pixels| *seen.entry(pixels).or_insert(*paint) == *paint)
-        })
-        .collect();
+    let entries: Vec<(&str, &str)> =
+        car.paints
+            .iter()
+            .map(|p| (p.as_str(), "STOCK"))
+            // The De Landau's model names this brushed steel picture, its car file two others.
+            .chain(Some(("cdelirim.tga", LOST_PAINT)).filter(|_| {
+                shell.lost_features && car.chassis.eq_ignore_ascii_case("cdelndau.cdf")
+            }))
+            .chain(
+                car.custom_paints
+                    .iter()
+                    .map(|p| (p.as_str(), "PAINT FOLDER")),
+            )
+            .chain(
+                catalog
+                    .own_paints
+                    .iter()
+                    .filter(|p| p.get(..3) == car.vdf.get(..3) && !car.custom_paints.contains(p))
+                    .map(|p| (p.as_str(), "PAINT FOLDER")),
+            )
+            .filter(|(paint, _)| {
+                art.ensure(paint, vfs, images);
+                art.pixels(paint)
+                    .is_none_or(|pixels| *seen.entry(pixels).or_insert(*paint) == *paint)
+            })
+            .collect();
     let active = entries
         .iter()
         .position(|(paint, _)| *paint == active_paint)

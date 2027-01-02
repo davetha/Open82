@@ -86,6 +86,7 @@ pub(crate) fn build_mode_sync_packet_json(session: &SimSession) -> String {
                 "wins": s.wins,
                 "losses": s.losses,
                 "carries": s.carries,
+                "time_in_game": s.time_in_game,
             })
         })
         .collect();
@@ -2988,7 +2989,61 @@ const LOST_MUSEUM_LAYOUT: &[(&str, f32, f32, f32)] = &[
     // Made to hang from a ceiling. It reaches 24 m down, to just above the signs before it.
     ("sd23bbd0", 0.0, -330.0, 41.3),
     ("a_pinet2", 42.0, -255.0, 5.3),
+    ("lost_101", -2.0, -194.0, 5.3),
+    ("lost_280", 12.0, -194.0, 5.3),
+    ("lost_inn", 36.0, -198.0, 5.3),
+    ("lost_bkk", 36.0, -214.0, 5.3),
+    ("lost_hos", 5.0, -194.0, 5.3),
 ];
+
+/// Sign pictures no model uses, hung on the retail signs of the same shape:
+/// `(new model, retail model, pictures to swap)`.
+const LOST_SIGN_FACES: &[(&str, &str, &[(&str, &str)])] = &[
+    (
+        "lost_101",
+        "sdgnstop",
+        &[
+            ("s_stgn01.tga", "sg_101frt.tga"),
+            ("ststbkg8.tga", "sg_101bck.tga"),
+        ],
+    ),
+    (
+        "lost_280",
+        "sdgnstop",
+        &[
+            ("s_stgn01.tga", "sg_280frn.tga"),
+            ("ststbkg8.tga", "sg_280bck.tga"),
+        ],
+    ),
+    ("lost_inn", "lvasgn07", &[("lv_plsff.bmp", "lv_plsbv.bmp")]),
+    ("lost_bkk", "lvasgn10", &[("lv_plsff.bmp", "lv_plsbv.bmp")]),
+    ("lost_hos", "sdgndntr", &[("s_stgn07.bmp", "lv_plshs.bmp")]),
+];
+
+/// The model with other pictures; names in it end with a zero byte, so their length may change.
+fn swap_sbx_pictures(model: &[u8], swaps: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(model.len() + 8);
+    let mut rest = model;
+    while !rest.is_empty() {
+        let swap = swaps.iter().find(|(from, _)| {
+            rest.get(..from.len())
+                .is_some_and(|n| n.eq_ignore_ascii_case(from.as_bytes()))
+                && rest.get(from.len()) == Some(&0)
+        });
+        let taken = match swap {
+            Some((from, to)) => {
+                out.extend_from_slice(to.as_bytes());
+                from.len()
+            }
+            None => {
+                out.push(rest[0]);
+                1
+            }
+        };
+        rest = &rest[taken..];
+    }
+    out
+}
 
 /// Registers the synthetic Lost Features Vault static overlay files (`lostbike.vdf`,
 /// cut turreted missile `.wdf`s, and the `lost_orph*.stf` museum props)
@@ -3057,9 +3112,18 @@ pub fn synthesize_m07a_overlay_from_m07(
             patched.push_str("\r\n");
         }
     }
+    for &(new, retail, swaps) in LOST_SIGN_FACES {
+        match base.read_bytes(&format!("{retail}.sbx")) {
+            Ok(model) => overlay.insert(&format!("{new}.sbx"), swap_sbx_pictures(&model, swaps)),
+            Err(e) => warn!("Lost Features: no {retail}.sbx, {new} stays away: {e}"),
+        }
+    }
     let spawn_x = 1126.72f32;
     let spawn_z = 959.77f32;
     for (idx, &(stem, lane, ahead, py)) in LOST_MUSEUM_LAYOUT.iter().enumerate() {
+        if stem.starts_with("lost_") && !overlay.exists(&format!("{stem}.sbx")) {
+            continue;
+        }
         let px = spawn_x + lane;
         let pz = spawn_z + ahead;
         let up = if stem == "sd23bbd0" { -1.0 } else { 1.0 };
@@ -21862,6 +21926,31 @@ Vehicle_Data {
         assert!(msa_txt.contains("m07a.mrm"));
         assert!(msa_txt.contains("LostVault_mfcannon"));
         assert!(msa_txt.contains("LostVault_aabngsgn"));
+    }
+
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn wave326_lost_signs_are_whole_models_with_their_own_pictures() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&dir) else {
+            return;
+        };
+        for (new, retail, swaps) in LOST_SIGN_FACES {
+            let model = vfs.read_bytes(&format!("{retail}.sbx")).unwrap();
+            let model = i82_formats::sbx::SbxModel::parse(&swap_sbx_pictures(&model, swaps))
+                .unwrap_or_else(|e| panic!("{new}: {e}"));
+            for (from, to) in *swaps {
+                let has = |n: &str| {
+                    (model.materials.iter()).any(|m| {
+                        m.texture_name
+                            .as_deref()
+                            .is_some_and(|t| t.eq_ignore_ascii_case(n))
+                    })
+                };
+                assert!(has(to) && !has(from), "{new} {to}");
+                assert!(vfs.read_bytes(to).is_ok(), "{to}");
+            }
+        }
     }
 
     #[test]

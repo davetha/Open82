@@ -1100,6 +1100,37 @@ pub(crate) fn path_aim(bot: &VehicleState, mut remaining: f32) -> Option<Vec3> {
     bot.bot_path.last().copied()
 }
 
+/// The original's drivers on a script path (0x1001dc00, 0x10026f90) only head for a point 11 m
+/// ahead: no feelers, no test for being stuck. Above 0.45 of steering they slow to cruise speed.
+pub(super) fn drive_path(
+    bot: &VehicleState,
+    aim: Vec3,
+    speed: Option<f32>,
+    dt: f32,
+) -> VehicleInput {
+    let to = (aim - bot.position)
+        .with_y(0.)
+        .normalize_or(heading(bot.yaw));
+    let fwd = bot.forward().with_y(0.).normalize_or(Vec3::Z);
+    let right = Vec3::new(-fwd.z, 0., fwd.x);
+    let angle = crate::vehicle::heading_angle(to.dot(right), to.dot(fwd));
+    let steer = write_turn(bot, tactical_turn(angle, dt));
+    let speed = speed.unwrap_or(25.);
+    let desired = if steer.abs() > 0.45 {
+        cruise_speed(bot).min(speed.max(5.))
+    } else {
+        speed
+    };
+    let pedal = speed_pedal(bot.velocity.length(), desired);
+    VehicleInput {
+        throttle: pedal.max(0.),
+        brake: (-pedal).max(0.),
+        steer,
+        steer_is_analog: true,
+        ..Default::default()
+    }
+}
+
 /// Watches whether a driver gets anywhere.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Hang {

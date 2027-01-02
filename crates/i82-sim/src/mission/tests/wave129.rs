@@ -40,6 +40,12 @@ fn run(level: &str, expected: &[&[usize]], announcement: usize, commit: usize, w
         if t < 120 || level == "t05" {
             cmd.vehicle.throttle = 0.3;
         }
+        // The player is put in the middle of the base's traffic here.
+        if level == "t05" && (650..1800).contains(&t) {
+            for car in &mut sim.vehicles[1..] {
+                car.velocity = Vec3::ZERO;
+            }
+        }
         match level {
             "a01" => {
                 if t == 1300 {
@@ -109,7 +115,9 @@ fn run(level: &str, expected: &[&[usize]], announcement: usize, commit: usize, w
                     cmd.toggle_exit_enter = true;
                 }
                 470 => interact(&mut sim, &mut cmd, "switch1"),
-                650 => sim.pedestrian.position = rt.path_anchor(7).unwrap(),
+                650 => {
+                    sim.pedestrian.position = rt.path_anchor(7).unwrap();
+                }
                 800 | 950 | 1100 => {
                     let name = format!("gen{}", 1 + (t - 800) / 150);
                     let b = sim

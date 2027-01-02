@@ -642,6 +642,9 @@ pub struct SimSession {
     soft_rams: Vec<(u32, u32)>,
     /// The empty cars of an arena as the map places them, with their weapons.
     map_cars: Option<Vec<(VehicleState, Vec<WeaponSlot>, Vec<WeaponSlot>)>>,
+    /// The bridge falls were recorded with cautious drivers on the script paths.
+    #[cfg(test)]
+    pub(crate) recorded_drivers: bool,
     respawn_requested: bool,
     /// Rounds fired this tick. A beam is gone again before the client can look it up.
     pub launched: Vec<Projectile>,
@@ -1485,6 +1488,8 @@ impl SimSession {
             remote_wrecks: Default::default(),
             soft_rams: Vec::new(),
             map_cars: None,
+            #[cfg(test)]
+            recorded_drivers: false,
             respawn_requested: false,
             cheat_freeze_ai: false,
             next_id: 1,
@@ -4976,6 +4981,20 @@ impl SimSession {
                 );
             }
         }
+        // 0x1000a282 attacks any object: Groove's trailer in t04.
+        let targets = self.mission_runtime.iter().flat_map(|rt| rt.attacked());
+        let objects: Vec<(String, VehicleState)> = targets
+            .filter_map(|name| {
+                let named = |b: &&crate::world::BreakableProp| {
+                    b.name.eq_ignore_ascii_case(name) && !b.broken
+                };
+                let b = self.world.breakables.iter().find(named)?;
+                let mut body = walker(b.team, b.center, Vec3::ZERO, 0.)?;
+                body.id = 0xa000_0000 | b.prop_id;
+                body.on_foot = false;
+                Some((name.to_owned(), body))
+            })
+            .collect();
         let foes: &[VehicleState] = if foes.is_empty() {
             &vehicles_snapshot
         } else {
@@ -4988,6 +5007,10 @@ impl SimSession {
                 vehicles_snapshot
                     .iter()
                     .find(|v| v.matches_actor(name) && v.is_active())
+                    .or_else(|| {
+                        let named = |(n, _): &&(String, _)| n.eq_ignore_ascii_case(name);
+                        objects.iter().find(named).map(|(_, body)| body)
+                    })
             }
         };
         // Both turret and trigger consume the command target. A dead
@@ -5652,6 +5675,41 @@ impl SimSession {
                         veh.steer_painted(&mut bot_inputs[vi], dt, &mut self.effects_rng);
                         continue;
                     }
+                    let scripted = order;
+                    #[cfg(test)]
+                    let scripted = scripted.filter(|_| !self.recorded_drivers);
+                    if let (Some(point), Some((ActorOrder::Goto(_), route))) = (goal.0, scripted)
+                        && veh.spec.locomotion == ChassisLocomotion::Wheeled
+                    {
+                        let aim = match route {
+                            Some(mission::Route::Path {
+                                path,
+                                index,
+                                gait: mission::PathGait::Exact,
+                                ..
+                            }) => (self.mission_runtime.as_ref())
+                                .and_then(|rt| rt.along_path(path, index, veh.position, 11.)),
+                            _ => ai::path_aim(veh, 11.),
+                        };
+                        let fire = ai::plan_drive(
+                            veh,
+                            goal,
+                            bot_targets[vi],
+                            &self.vehicle_weapons[vi],
+                            &self.world,
+                            self.ai_skill,
+                            None,
+                        )
+                        .fire;
+                        veh.bot_reverse_timer = 0.;
+                        veh.bot_stuck_timer = 0.;
+                        bot_inputs[vi] = ai::drive_path(veh, aim.unwrap_or(point), speed_limit, dt);
+                        bot_inputs[vi].fire = fire;
+                        // Never given up: the script still needs the car.
+                        ai::leave_hang(veh, &mut bot_inputs[vi], dt);
+                        veh.steer_painted(&mut bot_inputs[vi], dt, &mut self.effects_rng);
+                        continue;
+                    }
                     let tactical = (self.mission_runtime.is_none() || veh.bot_tactic.is_some())
                         && veh.spec.locomotion == ChassisLocomotion::Wheeled;
                     if let (Some(mut tactic), Some(enemy)) = (veh.bot_tactic, bot_targets[vi]) {
@@ -5853,14 +5911,45 @@ impl SimSession {
             let empty = self.vehicles.iter().enumerate().filter(|(_, v)| {
                 self.mission_runtime.is_none() && !v.occupied && !v.is_player && !v.destroyed
             });
-            self.map_cars = Some(
-                empty
-                    .map(|(i, v)| {
-                        let (guns, specials) = (&self.vehicle_weapons, &self.vehicle_specials);
-                        (v.clone(), guns[i].clone(), specials[i].clone())
-                    })
-                    .collect(),
-            );
+            let map_cars: Vec<_> = empty
+                .map(|(i, v)| {
+                    let (guns, specials) = (&self.vehicle_weapons, &self.vehicle_specials);
+                    let mut car = v.clone();
+                    car.map_car = Some(v.id);
+                    (car, guns[i].clone(), specials[i].clone())
+                })
+                .collect();
+            for v in &mut self.vehicles {
+                if map_cars.iter().any(|c| c.0.id == v.id) {
+                    v.map_car = Some(v.id);
+                }
+            }
+            self.map_cars = Some(map_cars);
+        }
+        // The mark goes with the body, whoever drives it. Free once no such car stands anywhere.
+        let mut standing: Vec<u32> = (self.vehicles.iter())
+            .filter(|v| !v.mission_hidden)
+            .filter_map(|v| v.map_car)
+            .collect();
+        // One lost in a driver's hands returns to the place of a car that was cleared away.
+        for (vi, veh) in self.vehicles.iter_mut().enumerate() {
+            let cleared = veh.mission_hidden && veh.destroyed && !veh.occupied && !veh.is_player;
+            if self.mission_runtime.is_some() || !cleared || veh.driver_lost || veh.regen.is_some()
+            {
+                continue;
+            }
+            let mut cars = self.map_cars.iter().flatten();
+            let gone = |c: &u32| !standing.contains(c);
+            let Some((car, guns, specials)) = cars.find(|c| c.0.map_car.as_ref().is_some_and(gone))
+            else {
+                break;
+            };
+            let id = veh.id;
+            veh.clone_from(car);
+            veh.id = id;
+            self.vehicle_weapons[vi].clone_from(guns);
+            self.vehicle_specials[vi].clone_from(specials);
+            standing.extend(car.map_car);
         }
         let mut player_replaced = false;
         let walking: Vec<u32> = self
@@ -5913,13 +6002,19 @@ impl SimSession {
                         .iter()
                         .any(|t| t.carrier_vehicle_id == Some(veh.id));
                 if veh.wreck_expired(dt, carrying) {
+                    let mark = veh.map_car.take().unwrap_or(u32::MAX);
                     veh.mission_hidden = true;
                     veh.clear_threats();
                     self.emitters.retire_mounts(veh.id);
                     // 0x10033122 frees the map's entry with the wreck, and a new car takes it.
                     let mut cars = self.map_cars.iter().flatten();
-                    if let Some((car, guns, specials)) = cars.find(|c| c.0.id == veh.id) {
+                    let gone = |c: &u32| *c == mark || !standing.contains(c);
+                    if let Some((car, guns, specials)) =
+                        cars.find(|c| c.0.map_car.as_ref().is_some_and(gone))
+                    {
+                        let id = veh.id;
                         veh.clone_from(car);
+                        veh.id = id;
                         self.vehicle_weapons[vi].clone_from(guns);
                         self.vehicle_specials[vi].clone_from(specials);
                     }

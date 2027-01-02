@@ -1207,6 +1207,9 @@ pub struct VehicleState {
     /// A stand-in for somebody walking, which the targeting code treats as a car.
     #[serde(skip)]
     pub on_foot: bool,
+    /// The place on the map this body came from. It stays with the body when drivers change.
+    #[serde(skip)]
+    pub map_car: Option<u32>,
     pub bot_overturned_timer: f32,
     #[serde(skip)]
     pub bot_path: Vec<Vec3>,
@@ -1736,6 +1739,7 @@ impl VehicleState {
             bot_reverse_timer: 0.0,
             bot_lane: (0.0, false),
             on_foot: false,
+            map_car: None,
             bot_overturned_timer: 0.0,
             bot_path: Vec::new(),
             bot_portals: Vec::new(),
@@ -2431,6 +2435,8 @@ impl VehicleState {
         specials: &mut [crate::weapons::WeaponSlot],
         now: f64,
     ) {
+        // A new car, not the one from the map that was wrecked.
+        self.map_car = None;
         self.paint_generation = self.paint_generation.wrapping_add(1);
         self.paint_dents.clear();
         self.weapon_selection = Default::default();

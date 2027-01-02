@@ -137,6 +137,7 @@ fn wave69_t11_survivor_killed() {
 
 pub(super) fn on_bridge() -> Option<(SimSession, usize, usize)> {
     let mut sim = load_test_session_mode("t09", GameMode::KillFest, true)?;
+    sim.recorded_drivers = true;
     let i = actor(&sim, "Creep3");
     let bi = sim
         .world
