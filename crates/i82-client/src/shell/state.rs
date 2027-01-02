@@ -747,6 +747,8 @@ pub struct ShellState {
     pub lost_audio_page: usize,
     pub mp_room_page: usize,
     pub credits_page: usize,
+    /// The player turned a page of the credits, so they stop turning by themselves.
+    pub credits_by_hand: bool,
     pub keybind_page: usize,
     pub garage: GarageEditorState,
     pub garage_snapshot: Option<GarageEditorState>,
@@ -901,6 +903,7 @@ impl ShellState {
             lost_audio_page: 0,
             mp_room_page: 0,
             credits_page: 0,
+            credits_by_hand: false,
             keybind_page: 0,
             garage: GarageEditorState::default(),
             garage_snapshot: None,

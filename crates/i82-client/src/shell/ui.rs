@@ -7103,14 +7103,18 @@ fn render_mobile_garage(
 }
 
 /// The pages of the original credits, which its file ends with `<E>`. Long ones are cut again.
-pub fn credits_pages(lines: &[String]) -> Vec<&[String]> {
+/// The pages of credit.txt. A phone held sideways has room for half of one.
+pub fn credits_pages<'a>(shell: &ShellState, lines: &'a [String]) -> Vec<&'a [String]> {
+    let flat = shell.last_viewport_layout == Some((true, false));
     lines
         .split(|l| l == i82_sim::catalog::CREDITS_PAGE_END)
-        .flat_map(|page| page.chunks(CREDITS_ROWS))
+        .flat_map(|page| page.chunks(if flat { 9 } else { 19 }))
         .collect()
 }
 
-const CREDITS_ROWS: usize = 17;
+/// A line of the credits that fades with its page.
+#[derive(Component)]
+pub struct CreditsLine;
 
 fn render_credits_screen(
     commands: &mut Commands,
@@ -7120,7 +7124,7 @@ fn render_credits_screen(
     chrome: &ShellChromeSprites,
 ) {
     let lines = &catalog.garage.credits_lines;
-    let pages = credits_pages(lines);
+    let pages = credits_pages(shell, lines);
     let total_pages = pages.len().max(1);
     let page = shell.credits_page.min(total_pages - 1);
 
@@ -7178,11 +7182,23 @@ fn render_credits_screen(
                 },
             ))
             .id();
+        let small = shell.last_viewport_layout.is_some_and(|(mobile, _)| mobile);
         for raw in pages.get(page).copied().unwrap_or_default() {
-            let (txt, col, sz) = if let Some(h) = raw.strip_prefix("# ") {
-                (h, C_AMBER, 12.5)
+            // The colours and sizes credit.txt asks for; a small screen gets smaller letters.
+            let (txt, col, sz) = if let Some(h) = raw.strip_prefix("## ") {
+                (
+                    h,
+                    Color::srgb_u8(61, 126, 193),
+                    if small { 15.0 } else { 22.0 },
+                )
+            } else if let Some(h) = raw.strip_prefix("# ") {
+                (
+                    h,
+                    Color::srgb_u8(1, 197, 84),
+                    if small { 12.5 } else { 18.0 },
+                )
             } else {
-                (raw.as_str(), C_PHOSPHOR, 11.0)
+                (raw.as_str(), C_PHOSPHOR, if small { 11.0 } else { 14.0 })
             };
             commands.spawn((
                 ChildOf(cols),
@@ -7191,10 +7207,15 @@ fn render_credits_screen(
                     font_size: FontSize::Px(sz),
                     ..default()
                 },
-                TextColor(col),
+                TextColor(col.with_alpha(if shell.credits_by_hand { 1.0 } else { 0.0 })),
+                CreditsLine,
                 Node {
                     // A heading starts its own block.
-                    margin: UiRect::top(Val::Px(if col == C_AMBER { 7.0 } else { 0.0 })),
+                    margin: UiRect::top(Val::Px(match raw.starts_with('#') {
+                        true if small => 3.0,
+                        true => 7.0,
+                        false => 0.0,
+                    })),
                     ..default()
                 },
             ));

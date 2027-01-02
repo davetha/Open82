@@ -3940,7 +3940,10 @@ fn retail_chase_view(
 ) -> (Vec3, Vec3) {
     let d = (1.5 * spec.view_radius).min(5.5);
     // Our own oversized bodies (UFO, helicopter, robot) would otherwise swallow the camera.
-    let back = (1.57 * d).max(spec.half_length + 2.0);
+    let back = (1.57 * d)
+        .max(spec.half_length + 2.0)
+        .max(3.0 * spec.half_height)
+        .max(2.0 * spec.half_width);
     let pivot = pos + rot * spec.bbox_center;
     let look = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch) * Vec3::Z;
     let eye = pivot - look * back + Vec3::Y * (0.5 * d);
@@ -5690,6 +5693,10 @@ pub fn step_simulation_system(
                                 sim_res
                                     .pending_muzzle_flashes
                                     .push((*position, shooter_rot, 0));
+                            }
+                            // Only the guns on a car throw brass.
+                            if on_foot.is_some() {
+                                continue;
                             }
                             let s1 = (sim_res.session.sim_time * 97.0).sin();
                             let s2 = (sim_res.session.sim_time * 173.3).cos();

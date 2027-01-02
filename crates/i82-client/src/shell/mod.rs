@@ -35,8 +35,8 @@ use crate::shell::state::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::shell::ui::PickedFor;
 use crate::shell::ui::{
-    PadMenu, PendingShellActions, ShellAction, ShellScroll, credits_pages, rebuild_shell_ui_system,
-    shell_pointer_hit_test_system, shell_scroll_system, spawn_shell_root,
+    CreditsLine, PadMenu, PendingShellActions, ShellAction, ShellScroll, credits_pages,
+    rebuild_shell_ui_system, shell_pointer_hit_test_system, shell_scroll_system, spawn_shell_root,
 };
 use crate::{
     ActiveSim, ActiveVfs, KeyBindings, LaunchConfigRes, PendingSceneReload, RearViewMirrorEnabled,
@@ -74,10 +74,54 @@ impl Plugin for DynaDyneShellPlugin {
                     drag::garage_drag_system,
                     shell_button_system,
                     sync_credits_audio_system,
+                    turn_credits_system,
                     rebuild_shell_ui_system,
                 )
                     .chain(),
             );
+    }
+}
+
+/// How long `credits.wav` plays.
+const CREDITS_TUNE: f32 = 164.5;
+
+/// The page of the credits after `secs`, and how bright it is. 0x10005d10: every page fades in
+/// and out in even steps. Its clock counted redraws, so the tune sets the pace here.
+fn credits_at(secs: f32, pages: usize) -> (usize, f32) {
+    let last = pages.max(1) as f32 - 0.5;
+    let turn = (secs / CREDITS_TUNE * pages as f32).min(last);
+    (turn as usize, 1.0 - (turn.fract() * 2.0 - 1.0).abs())
+}
+
+fn turn_credits_system(
+    time: Res<Time>,
+    mut shell: Option<ResMut<ShellState>>,
+    catalog: Res<ShellCatalogRes>,
+    mut texts: Query<&mut TextColor, With<CreditsLine>>,
+    mut secs: Local<f32>,
+) {
+    let Some(shell) = shell.as_mut() else { return };
+    if !shell.open || shell.screen != ShellScreen::Credits {
+        if *secs > 0.0 {
+            *secs = 0.0;
+            shell.credits_page = 0;
+            shell.credits_by_hand = false;
+        }
+        return;
+    }
+    *secs += time.delta_secs().min(0.1);
+    let mut bright = 1.0;
+    if !shell.credits_by_hand {
+        let pages = credits_pages(shell, &catalog.garage.credits_lines).len();
+        let page;
+        (page, bright) = credits_at(*secs, pages);
+        if page != shell.credits_page {
+            shell.credits_page = page;
+            shell.dirty = true;
+        }
+    }
+    for mut color in &mut texts {
+        color.0.set_alpha(bright);
     }
 }
 
@@ -2503,8 +2547,11 @@ fn shell_button_system(
                 shell.dirty = true;
             }
             ShellAction::CreditsPage(d) => {
-                let pages = credits_pages(&catalog.garage.credits_lines).len().max(1) as i32;
+                let pages = credits_pages(shell, &catalog.garage.credits_lines)
+                    .len()
+                    .max(1) as i32;
                 shell.credits_page = (shell.credits_page as i32 + d).rem_euclid(pages) as usize;
+                shell.credits_by_hand = true;
                 shell.dirty = true;
             }
             ShellAction::GarageEquipAndDrive => {
@@ -4916,6 +4963,18 @@ mod tests {
             loaded.apply_json(&kb.to_json());
             assert_eq!(loaded.horn, key);
         }
+    }
+
+    #[test]
+    fn wave302_credits_fade_in_out_and_stay_on_the_last_page() {
+        assert_eq!(credits_at(0.0, 34), (0, 0.0));
+        let half = CREDITS_TUNE / 68.0;
+        let (page, bright) = credits_at(half, 34);
+        assert!(page == 0 && bright > 0.99);
+        let (page, bright) = credits_at(half * 2.01, 34);
+        assert!(page == 1 && bright < 0.05);
+        assert_eq!(credits_at(9000.0, 34), (33, 1.0));
+        assert_eq!(credits_at(1.0, 0).0, 0);
     }
 
     #[test]

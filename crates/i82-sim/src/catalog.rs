@@ -877,15 +877,18 @@ pub fn scan_credits_lines(game_dir: Option<&Path>, vfs: &dyn VfsProvider) -> Vec
     for line in text.lines() {
         let mut clean = String::with_capacity(line.len());
         let mut in_tag = false;
-        let mut is_header = false;
         let trimmed_raw = line.trim();
         if trimmed_raw == "<E>" {
             out.push(CREDITS_PAGE_END.to_string());
             continue;
         }
-        if trimmed_raw.contains("<p:22>") || trimmed_raw.contains("<p:18>") {
-            is_header = true;
-        }
+        let mark = if trimmed_raw.contains("<p:22>") {
+            "## "
+        } else if trimmed_raw.contains("<p:18>") {
+            "# "
+        } else {
+            ""
+        };
         for ch in trimmed_raw.chars() {
             match ch {
                 '<' => in_tag = true,
@@ -898,11 +901,7 @@ pub fn scan_credits_lines(game_dir: Option<&Path>, vfs: &dyn VfsProvider) -> Vec
         if s.is_empty() {
             continue;
         }
-        if is_header {
-            out.push(format!("# {s}"));
-        } else {
-            out.push(s.to_string());
-        }
+        out.push(format!("{mark}{s}"));
     }
     out
 }
