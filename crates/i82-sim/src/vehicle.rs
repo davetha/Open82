@@ -1119,6 +1119,8 @@ pub struct PaintDentHit {
     pub local_normal: Vec3,
     /// Mode 4 always uses the full stamp, independent of HP loss.
     pub intensity: f32,
+    /// How hard a crash bends the body there, 0 to 1 (0x10129e55). Bullets only scratch.
+    pub bend: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2353,7 +2355,17 @@ impl VehicleState {
                 local_point: inverse * (point - self.position),
                 local_normal,
                 intensity: 1.,
+                bend: 0.,
             });
+        }
+    }
+
+    /// A dent that also bends the body (0x100632fd, 0x101d1772).
+    pub(crate) fn crush(&mut self, point: Vec3, normal: Vec3, damage: f32) {
+        let before = self.paint_dents.len();
+        self.dent(point, normal);
+        for hit in &mut self.paint_dents[before..] {
+            hit.bend = (damage / 3000.).clamp(0., 1.);
         }
     }
 
@@ -4005,7 +4017,7 @@ fn integrate_vehicle(
             if dmg > 0.0 {
                 // 0x100632fd excludes wheel-only bottom-outs.
                 if let Some(point) = corner_point {
-                    v.dent(point, -contact_normal);
+                    v.crush(point, -contact_normal, dmg);
                 }
                 if v.apply_actor_damage(dmg, if bottomed_out_wheels >= 2 { 2 } else { 3 }) {
                     v.crash_death = Some(None);
@@ -4931,8 +4943,8 @@ pub(crate) fn resolve_vehicle_contact(
             contact.damage = base_dmg;
             if base_dmg > 0. {
                 // Retail tests the unsplit damage on pass zero for both cars.
-                a.dent(p_contact, n);
-                b.dent(p_contact, -n);
+                a.crush(p_contact, n, base_dmg);
+                b.crush(p_contact, -n, base_dmg);
                 // 0x101d020c/1b stores each split before applying
                 // either bumper. Both independent cones can pass.
                 contact.damage_a = base_dmg * (inv_a / inv_sum);

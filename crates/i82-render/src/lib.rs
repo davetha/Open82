@@ -299,6 +299,10 @@ pub struct BdyUvTriangle {
 #[derive(Component, Debug, Clone, Copy)]
 pub struct VehiclePaintMesh;
 
+/// Every piece of a car's body shell, glass included. Crashes bend it (`0x1011d180`).
+#[derive(Component, Debug, Clone, Copy)]
+pub struct VehicleBodyPanel;
+
 /// Attached to each vehicle root spawned by `spawn_vehicle_with_opts` carrying the original paint
 /// texture name and `BDY` triangle/UV lookup table for dynamic `paintdmg.tga` dent stamping (R2).
 #[derive(Component, Debug, Clone)]
@@ -462,6 +466,15 @@ pub struct GunPart {
     pivot: Option<Vec3>,
 }
 
+/// The joint a turret turns about: 0x101c8325 takes a name ending in GN. The lost missile
+/// launchers number theirs (GSRP11GN1).
+fn is_gun(name: &str) -> bool {
+    (name
+        .trim_end_matches(|c: char| c.is_ascii_digit())
+        .to_ascii_uppercase())
+    .ends_with("GN")
+}
+
 impl GunPart {
     pub(crate) fn new(
         model: &i82_formats::sbx::SbxModel,
@@ -481,7 +494,7 @@ impl GunPart {
         let mut next = Some(node);
         while let Some(i) = next.filter(|_| joints.len() < model.nodes.len()) {
             let here = &model.nodes[i];
-            if here.name.to_ascii_uppercase().ends_with("GN") {
+            if is_gun(&here.name) {
                 stand = Some(model.world_transform(i).w_axis.truncate());
             }
             let base =
@@ -494,7 +507,8 @@ impl GunPart {
         joints.reverse();
         let turns = lod == ModelLod::WeaponTurret;
         // A turret without such a joint turns as a whole; with one, the stand stays put.
-        let jointed = (model.nodes.iter()).any(|n| n.name.to_ascii_uppercase().ends_with("GN"));
+        let jointed = (model.nodes.iter().enumerate())
+            .any(|(i, n)| is_gun(&n.name) && model::should_render_node(model, i, lod));
         let pivot = stand.or((!jointed).then_some(Vec3::ZERO)).filter(|_| turns);
         (pivot.is_some() || joints.iter().any(|(_, clip)| clip.is_some())).then_some(Self {
             gun,

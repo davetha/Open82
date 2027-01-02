@@ -16,6 +16,24 @@ pub(crate) fn take_mission_result() -> Option<(bool, Option<String>)> {
         .and_then(|l| l.lock().unwrap().take())
 }
 
+/// Takes a mission's end out of the events, which the next physics step would throw away.
+pub(crate) fn drain_immediate_mission_results(session: &mut SimSession) {
+    session.events.retain(|ev| {
+        if let SimEvent::MissionResult { succeeded, quip } = ev {
+            push_mission_result(*succeeded, quip.clone());
+            return false;
+        }
+        true
+    });
+}
+
+/// IMLAME ends the mission between two physics steps.
+pub(crate) fn type_cheat(session: &mut SimSession, code: &str) -> String {
+    let answer = session.apply_cheat_code(code);
+    drain_immediate_mission_results(session);
+    answer
+}
+
 pub(crate) fn queue_outbound_mp_json(json: String) {
     SHARED_OUTBOUND_MP
         .get_or_init(|| std::sync::Mutex::new(Vec::new()))
@@ -116,6 +134,7 @@ pub(crate) fn build_mode_sync_packet_json(session: &SimSession) -> String {
 }
 
 pub mod base_signs;
+mod bends;
 mod free_eye;
 #[cfg(not(target_arch = "wasm32"))]
 mod gamepad;
@@ -5518,7 +5537,7 @@ pub fn step_simulation_system(
                         *paint = v.paint_generation;
                         hits.clear();
                     }
-                    if hits.len() < 400 {
+                    if hits.len() < if hit.bend > 0. { 600 } else { 400 } {
                         hits.push(hit);
                     }
                     if sim_mut.pending_paint_dents.len() < 64 {
@@ -13780,6 +13799,8 @@ fn rear_view_pose(sim: &ActiveSim) -> Option<Transform> {
     if sim.show_wireframe_map
         || sim.scene.playing()
         || !matches!(sim.cam_mode, CameraMode::Interior | CameraMode::Chase)
+        // It hangs in front of the windscreen, not wherever the driver looks.
+        || (sim.cam_mode == CameraMode::Interior && sim.look_yaw_offset.abs() > 0.05)
     {
         return None;
     }
@@ -14264,6 +14285,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
             ),
         )
         .init_resource::<VehiclePaintDamageState>()
+        .init_resource::<bends::BentBodies>()
         .init_resource::<RoofFade>()
         .init_resource::<RetailHudOverlayTimers>()
         .add_systems(
@@ -14289,6 +14311,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
                     .after(sync_vehicle_lights_system),
                 sync_retail_hud_overlays_system.after(step_simulation_system),
                 sync_vehicle_paint_damage_system.after(sync_sim_visuals_system),
+                bends::bend_car_bodies_system.after(sync_sim_visuals_system),
             ),
         );
     #[cfg(not(target_arch = "wasm32"))]
@@ -15732,8 +15755,7 @@ mod wasm_entry {
                     }
                     WasmBridgeCmd::ApplyCheat(code) => {
                         if let Some(sim) = active_sim.as_deref_mut() {
-                            let _ = sim.session.apply_cheat_code(&code);
-                            drain_immediate_mission_results(&mut sim.session);
+                            let _ = type_cheat(&mut sim.session, &code);
                         }
                     }
                     WasmBridgeCmd::EndMissionIncomplete => {
@@ -17133,18 +17155,6 @@ mod wasm_entry {
         push_bridge_cmd(WasmBridgeCmd::SetBailOutDive(enabled));
     }
 
-    fn drain_immediate_mission_results(session: &mut SimSession) {
-        let mut remaining = Vec::with_capacity(session.events.len());
-        for ev in session.events.drain(..) {
-            if let SimEvent::MissionResult { succeeded, quip } = ev {
-                super::push_mission_result(succeeded, quip);
-            } else {
-                remaining.push(ev);
-            }
-        }
-        session.events = remaining;
-    }
-
     #[wasm_bindgen]
     pub fn apply_cheat_code(code: &str) -> String {
         let norm = code.trim().to_ascii_uppercase();
@@ -17986,6 +17996,7 @@ mod wasm_entry {
             ),
         )
         .init_resource::<VehiclePaintDamageState>()
+        .init_resource::<bends::BentBodies>()
         .init_resource::<RoofFade>()
         .init_resource::<RetailHudOverlayTimers>()
         .add_systems(
@@ -18011,6 +18022,7 @@ mod wasm_entry {
                     .after(sync_vehicle_lights_system),
                 sync_retail_hud_overlays_system.after(step_simulation_system),
                 sync_vehicle_paint_damage_system.after(sync_sim_visuals_system),
+                bends::bend_car_bodies_system.after(sync_sim_visuals_system),
             ),
         );
         app.run();

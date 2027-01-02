@@ -21,7 +21,7 @@ use crate::{
     AmbientPropAnimNode, BdyUvTriangle, BunkerTurret, CockpitGaugeKind, CockpitLampKind,
     CockpitReadoutKind, GateAnimNode, GunPart, HandgunSide, LampKind, MountedGun, MountedWeapon,
     RenderError, RenderResult, SbxAnimClip, SbxAnimatedNode, SbxEyeSocket, SbxUvAnim,
-    SwitchAnimNode, VehicleCockpitArrow, VehicleCockpitGauge, VehicleCockpitLamp,
+    SwitchAnimNode, VehicleBodyPanel, VehicleCockpitArrow, VehicleCockpitGauge, VehicleCockpitLamp,
     VehicleCockpitRadarPanel, VehicleCockpitReadout, VehicleCockpitVpit, VehicleCockpitWeaponPanel,
     VehicleCockpitWindshield, VehicleExteriorBody, VehicleHeadlightProjector, VehicleLamp,
     VehicleMortar, VehiclePaintMesh, VehiclePaintSurface, VehiclePovHandgunRig, VehicleRegenGlow,
@@ -3110,13 +3110,14 @@ pub fn spawn_sbx_model_opts(
             "g_tachometer" => Some(CockpitGaugeKind::Tachometer),
             _ => None,
         };
+        let is_body = paint_override.is_some() && node_low.contains("bdy");
         let is_cockpit_weapons = node_low == "g_weapons";
         let is_cockpit_radar = node_low == "g_radar";
         let is_cockpit_arrow = node_low == "g_arrow";
         let is_cockpit_windshield = node_low == "windshield";
 
         for (mat_idx, faces) in by_mat {
-            let usage = if gauge_kind.is_some() {
+            let usage = if gauge_kind.is_some() || is_body {
                 RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD
             } else {
                 RenderAssetUsages::RENDER_WORLD
@@ -3274,6 +3275,7 @@ pub fn spawn_sbx_model_opts(
                 d.spawn_node(
                     commands,
                     (node_idx, mat_idx),
+                    is_body,
                     node_tf,
                     submesh_parent,
                     &mat_handle,
@@ -3307,6 +3309,9 @@ pub fn spawn_sbx_model_opts(
             }
             if mat_is_paint.get(mat_idx as usize).copied().unwrap_or(false) {
                 submesh.insert(VehiclePaintMesh);
+            }
+            if is_body {
+                submesh.insert(VehicleBodyPanel);
             }
             if let Some((ref side_mat, ref edge_mat)) = blown_wheel_mats {
                 let is_side = model

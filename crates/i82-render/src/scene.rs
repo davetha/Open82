@@ -1333,6 +1333,32 @@ mod tests {
 
     #[test]
     #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn wave341_a_lost_missile_launcher_turns_on_its_stand() {
+        use crate::GunPart;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        for name in ["gmaim9.sbx", "gmdrrdr.sbx"] {
+            let model = SbxModel::parse(&vfs.read_bytes(name).unwrap()).unwrap();
+            let lod = ModelLod::WeaponTurret;
+            let turns = |joint: &str| {
+                let i = model.nodes.iter().position(|n| n.name == joint).unwrap();
+                GunPart::new(&model, i, lod, Entity::PLACEHOLDER).is_some_and(|part| {
+                    let pose = |yaw| part.pose(f32::INFINITY, Quat::from_rotation_y(yaw));
+                    pose(0.0).rotation != pose(1.0).rotation
+                })
+            };
+            assert!(
+                turns("GSRP11GN1") && turns("GSRP11MS") && !turns("GSRP11BS"),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn a_cannon_kicks_back_and_its_turret_turns_on_a_fixed_stand() {
         use crate::GunPart;
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");

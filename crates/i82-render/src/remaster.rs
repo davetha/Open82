@@ -30,7 +30,7 @@ use crate::model::{
 };
 use crate::night::NeonArtCache;
 use crate::texture::{TextureCache, TextureRole, build_mipmapped_rgba8_image};
-use crate::{VehiclePaintMesh, VehicleWheelRimMesh};
+use crate::{VehicleBodyPanel, VehiclePaintMesh, VehicleWheelRimMesh};
 
 /// Detailed models are drawn up to this far away; the original takes over beyond it.
 pub const CAR_RANGE: f32 = 48.0;
@@ -294,7 +294,8 @@ pub fn to_mesh(part: &Part) -> Mesh {
     let tangents = tangents(part);
     Mesh::new(
         PrimitiveTopology::TriangleList,
-        RenderAssetUsages::RENDER_WORLD,
+        // Crashes bend a copy of it.
+        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
     )
     .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, part.positions.clone())
     .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, part.normals.clone())
@@ -620,6 +621,7 @@ impl Loaded {
         &self,
         commands: &mut Commands,
         (node, material): (usize, u16),
+        body: bool,
         at: Transform,
         parent: Entity,
         original: &Handle<StandardMaterial>,
@@ -658,6 +660,9 @@ impl Loaded {
             ));
             if piece.kind == Kind::Paint {
                 twin.insert(VehiclePaintMesh);
+            }
+            if body {
+                twin.insert(VehicleBodyPanel);
             }
         }
         found

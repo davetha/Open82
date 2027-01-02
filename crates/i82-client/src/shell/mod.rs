@@ -660,7 +660,7 @@ fn shell_input_system(
                             .trim()
                             .to_ascii_uppercase();
                         if let Some(sim) = active_sim.as_deref_mut() {
-                            let res = sim.session.apply_cheat_code(&code);
+                            let res = crate::type_cheat(&mut sim.session, &code);
                             shell.status_message = Some(res);
                         } else {
                             shell.status_message =
@@ -796,7 +796,7 @@ fn shell_input_system(
             if let Some(code) = i82_sim::match_cheat_code_suffix(&shell.live_cheat_buf) {
                 shell.live_cheat_buf.clear();
                 if let Some(sim) = active_sim.as_deref_mut() {
-                    let res = sim.session.apply_cheat_code(code);
+                    let res = crate::type_cheat(&mut sim.session, code);
                     shell.status_message = Some(res);
                     shell.dirty = true;
                 }
@@ -3437,7 +3437,7 @@ fn shell_button_system(
                     .to_ascii_uppercase();
                 if !code.is_empty() {
                     if let Some(sim) = active_sim.as_deref_mut() {
-                        let res = sim.session.apply_cheat_code(&code);
+                        let res = crate::type_cheat(&mut sim.session, &code);
                         shell.status_message = Some(res);
                     } else {
                         shell.status_message =
