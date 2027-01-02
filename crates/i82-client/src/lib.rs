@@ -10439,7 +10439,8 @@ pub fn spawn_sbx_vfx_system(
         }
         let model_name = match kind {
             // On the disc, but no weapon uses it.
-            2 if lost => "mfcannon.sbx",
+            // From the driver's seat a gun on the roof would fill the windscreen with it.
+            2 if lost && sim_res.cam_mode != CameraMode::Interior => "mfcannon.sbx",
             2 | 3 => continue,
             1 => "mfrocket.sbx",
             _ => "mfmachgn.sbx",
@@ -14072,19 +14073,22 @@ fn rear_view_viewport(size: UVec2) -> Option<Viewport> {
 /// on the upper-left, `G_weapons` in the upper-center visor and the warning lamps in the bar
 /// to the right of it; the mirror goes into the corner below that bar.
 fn rear_view_viewport_for_mode(size: UVec2, cam_mode: CameraMode) -> Option<Viewport> {
-    if cam_mode != CameraMode::Interior || size.x < 480 {
+    if cam_mode != CameraMode::Interior || size.y == 0 {
         return rear_view_viewport(size);
     }
-    let height = (size.x / 15).min(size.y / 8);
+    // On an upright phone the dashboard fills only the middle of the picture.
+    let widen = i82_ui::cockpit_widening(size.x as f32 / size.y as f32);
+    let cabin = (size.y as f32 / widen) as u32;
+    let height = (size.x / 15).min(cabin / 8);
     if height < 8 {
         return None;
     }
     let width = height * 4;
     let margin = (size.x / 40).max(8);
     // The visor keeps its size against the height of the picture.
-    let x = (size.x / 2 + size.y / 4).min(size.x.saturating_sub(width + margin));
+    let x = (size.x / 2 + cabin / 4).min(size.x.saturating_sub(width + margin));
     Some(Viewport {
-        physical_position: UVec2::new(x, size.y * 29 / 200),
+        physical_position: UVec2::new(x, (size.y - cabin) / 2 + cabin * 29 / 200),
         physical_size: UVec2::new(width, height),
         ..default()
     })

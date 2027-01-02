@@ -2792,7 +2792,9 @@ pub fn spawn_sbx_model_opts(
                         images,
                     );
                 }
-                if !is_self_lit && !is_glass_mat && !is_wheel_lod && surface.is_none() {
+                // The sheet of a car masks the shine, so that the rubber of its wheels stays dull.
+                let masked = !is_wheel_lod || is_gloss_surface;
+                if !is_self_lit && !is_glass_mat && masked && surface.is_none() {
                     mr_tex = textures.load_metallic_roughness_map(
                         tex_name,
                         role,

@@ -2244,12 +2244,12 @@ fn render_trip_screen(
             ChildOf(parent),
             Node {
                 width: Val::Percent(100.0),
-                flex_grow: 1.0,
+                // The page scrolls on a phone, so the list keeps its full height.
+                flex_shrink: 0.0,
                 display: Display::Grid,
                 grid_template_columns: vec![GridTrack::flex(1.0), GridTrack::flex(1.0)],
                 row_gap: Val::Px(5.0),
                 column_gap: Val::Px(8.0),
-                overflow: Overflow::clip(),
                 ..default()
             },
         ))
@@ -5157,12 +5157,8 @@ fn render_chassis_screen(
         ));
         if is_active {
             commands.spawn((
-                ChildOf(card),
+                ChildOf(info),
                 Text::new("ACTIVE"),
-                Node {
-                    flex_shrink: 0.0,
-                    ..default()
-                },
                 TextFont {
                     font_size: FontSize::Px(9.5),
                     ..default()

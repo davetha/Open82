@@ -1319,7 +1319,7 @@ enum MirrorHud {
     Scoreboard,
 }
 
-type MirrorHudLayoutKey = (Option<[i32; 4]>, bool, bool, bool, bool);
+type MirrorHudLayoutKey = (Option<[i32; 4]>, bool, bool, u32, bool, bool);
 
 fn sync_mirror_hud(
     cameras: Query<&Camera, With<RearViewMirrorCamera>>,
@@ -1344,6 +1344,10 @@ fn sync_mirror_hud(
             max: r.max / scale,
         });
     let upright = windows.single().is_ok_and(|w| w.height() > w.width());
+    let aspect = windows
+        .single()
+        .map_or(1.5, |w| w.width() / w.height().max(1.0));
+    let widen = cockpit_widening(aspect);
     let touch = state.as_deref().is_some_and(|s| s.touch_buttons);
     let key: MirrorHudLayoutKey = (
         rect.map(|r| {
@@ -1356,6 +1360,7 @@ fn sync_mirror_hud(
         }),
         show_map,
         in_interior_cockpit,
+        (widen * 100.0) as u32,
         upright,
         touch,
     );
@@ -1387,7 +1392,8 @@ fn sync_mirror_hud(
                 node.top = if show_map {
                     Val::Percent(82.0)
                 } else if in_interior_cockpit {
-                    Val::Percent(34.0)
+                    // Just below the top of the dashboard, which an upright phone has in the middle.
+                    Val::Percent(50.0 - 16.0 / widen)
                 } else if upright {
                     // Below the weapons, which fill the width of a phone.
                     Val::Px(below.max(215.0))
