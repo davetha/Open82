@@ -14633,8 +14633,7 @@ mod tests {
     // catalog. A clear test strip makes acceleration independent of scenery.
     fn wave49_test_strip() -> Option<SimSession> {
         let mut sim = load_test_session("m10")?;
-        sim.world.mesh_colliders.clear();
-        sim.world.box_colliders.clear();
+        sim.world.clear_objects();
         sim.world.water_level = 0.0;
         for tile in &mut sim.world.terrain.tiles {
             tile.heights.fill(1000);

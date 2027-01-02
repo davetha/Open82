@@ -4138,14 +4138,15 @@ mod tests {
                 "t24" => {
                     // No push from the wreck at 853 after 0x1006844f.
                     // Path 3 and the result both move three ticks later.
-                    // Pole colliders (0x100b0857) and tire slip (0x100cc7a0) shift the last two again.
+                    // Pole colliders (0x100b0857) and tire slip (0x100cc7a0) shift the last two again,
+                    // and so do shots that only meet visible faces (0x100eba20).
                     assert_eq!(
                         phases.iter().map(|p| p.0).collect::<Vec<_>>(),
-                        [752, 1153, 1817]
+                        [752, 1153, 1816]
                     );
                     assert_eq!(kills, [(853, 7)]);
-                    assert_eq!(announced, Some(1817));
-                    assert_eq!(results, [(2057, true)]);
+                    assert_eq!(announced, Some(1816));
+                    assert_eq!(results, [(2056, true)]);
                 }
                 _ => {}
             }

@@ -82,8 +82,9 @@ fn wave72_t11_recording() {
             escape.get_or_insert(tick);
         }
         if rt.is_failed() {
-            // Re-recorded with the retail colliders (0x100b0857) tire slip (0x100cc7a0) and lanes (0x10004810).
-            assert_eq!(escape, Some(11_568));
+            // Re-recorded with the retail colliders (0x100b0857) tire slip (0x100cc7a0), lanes (0x10004810)
+            // and road points every two metres (0x100a5b30).
+            assert_eq!(escape, Some(11_571));
             assert_eq!(tick, 12_024);
             println!("t11 escape {escape:?} failure {tick}");
             return;

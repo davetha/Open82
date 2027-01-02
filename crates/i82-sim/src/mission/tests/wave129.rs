@@ -127,8 +127,9 @@ fn run(level: &str, expected: &[&[usize]], announcement: usize, commit: usize, w
                         .find(|b| b.name.eq_ignore_ascii_case(&name))
                         .unwrap();
                     b.hp = 1.;
+                    // From the ground: the top half is mostly air between the masts.
                     sim.pedestrian.position =
-                        b.center - Vec3::Z * (b.half_extents.z + 3.) - Vec3::Y;
+                        b.center - Vec3::Z * (b.half_extents.z + 3.) - Vec3::Y * b.half_extents.y;
                     sim.pedestrian.velocity = Vec3::ZERO;
                     sim.pedestrian.yaw = 0.;
                     cmd.pedestrian.fire_handgun = true;

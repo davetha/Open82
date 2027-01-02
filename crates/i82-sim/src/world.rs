@@ -1,4 +1,5 @@
 mod contacts;
+mod shots;
 mod surfaces;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -450,32 +451,50 @@ fn add_road(tiles: &mut RoadTiles, road: &i82_formats::ascii::RoadDef, material:
     }
 }
 
-// The right and left edge along a road, seen in drawing direction.
+// The right and left edge along a road, seen in drawing direction, about every two metres
+// (0x100a5850, 0x100a5b30). The rest of a segment counts towards the first step of the next.
 fn road_edges(road: &i82_formats::ascii::RoadDef) -> Vec<(Vec2, Vec2)> {
+    const STEP: f32 = 2.;
     let half = road.lanes.max(1) as f32 * 2.5;
-    let mut mid: Vec<Vec2> = Vec::new();
+    let mut edges = Vec::new();
+    let mut left_over = STEP;
     for segment in &road.segments {
-        match segment {
-            RoadSegment::Straight([a, b]) => mid.extend([a.xz(), b.xz()]),
-            RoadSegment::Curved([a, b, c, d]) => mid.extend((0..=12).map(|i| {
-                let t = i as f32 / 12.;
+        let at = |t: f32| match segment {
+            RoadSegment::Straight([a, b]) => a.xz().lerp(b.xz(), t),
+            RoadSegment::Curved([a, b, c, d]) => {
                 let u = 1. - t;
-                (*a * (u * u * u)
-                    + *b * (3. * u * u * t)
-                    + *c * (3. * u * t * t)
-                    + *d * (t * t * t))
-                    .xz()
-            })),
+                a.xz() * (u * u * u)
+                    + b.xz() * (3. * u * u * t)
+                    + c.xz() * (3. * u * t * t)
+                    + d.xz() * (t * t * t)
+            }
+        };
+        let length = match segment {
+            RoadSegment::Straight([a, b]) => a.xz().distance(b.xz()),
+            RoadSegment::Curved([a, b, c, d]) => [(a, b), (b, c), (c, d)]
+                .map(|(p, q)| p.xz().distance(q.xz()))
+                .iter()
+                .sum(),
+        };
+        // Ten looks per metre, and a bound for a broken file.
+        let looks = (length * 10.).clamp(1., 100_000.) as usize;
+        let mut before = at(0.);
+        for i in 0..=looks {
+            let t = |i: usize| i.min(looks) as f32 / looks as f32;
+            let point = at(t(i));
+            left_over += point.distance(before);
+            let ahead = at(t(i + 1)) - at(t(i.saturating_sub(1)));
+            before = point;
+            if left_over >= STEP
+                && let Some(dir) = ahead.try_normalize()
+            {
+                left_over = 0.;
+                let side = dir.perp() * half;
+                edges.push((point + side, point - side));
+            }
         }
     }
-    mid.dedup_by(|a, b| a.distance_squared(*b) < 0.01);
-    (0..mid.len())
-        .filter_map(|i| {
-            let to = mid[(i + 1).min(mid.len() - 1)] - mid[i.saturating_sub(1)];
-            let side = to.try_normalize()?.perp() * half;
-            Some((mid[i] + side, mid[i] - side))
-        })
-        .collect()
+    edges
 }
 
 // This is a global config.def token (0x10070028), independent of
@@ -745,6 +764,7 @@ pub struct SimWorld {
     box_props: Vec<u32>,
     probe_excluded: Vec<bool>,
     bsp_breakaways: Vec<bool>,
+    shot_bodies: BTreeMap<u32, shots::ShotBody>,
     /// Placements a car hits as plain boxes, which push back harder than a mesh.
     pub(crate) solid_boxes: BTreeSet<u32>,
     pub(crate) solid_poles: BTreeSet<u32>,
@@ -1330,6 +1350,8 @@ impl SimWorld {
         let mut camera_occluder_boxes = Vec::new();
         let mut probe_excluded = vec![false; msa.objects.len()];
         let mut bsp_breakaways = vec![false; msa.objects.len()];
+        let mut shot_bodies = BTreeMap::new();
+        let mut shot_models: HashMap<String, Option<Arc<shots::ShotModel>>> = HashMap::new();
         let mut solid_boxes = BTreeSet::new();
         let mut solid_poles = BTreeSet::new();
         let mut tower_effects = BTreeMap::new();
@@ -1435,7 +1457,7 @@ impl SimWorld {
                 c.clone()
             } else {
                 let parsed = resolve_sbx_bytes(&gkey, vfs).and_then(|b| SbxModel::parse(&b).ok());
-                sbx_cache.insert(gkey, parsed.clone());
+                sbx_cache.insert(gkey.clone(), parsed.clone());
                 parsed
             };
 
@@ -1478,7 +1500,23 @@ impl SimWorld {
                 tower_effects.insert(placement_idx as u32, pos.with_y(y));
             }
 
+            let mut shot_body = |breakaway| {
+                let shape = shot_models.entry(gkey.clone());
+                let shape = shape.or_insert_with(|| shots::ShotModel::new(&model));
+                if let Some(shape) = shape {
+                    shot_bodies.insert(
+                        placement_idx as u32,
+                        shots::ShotBody {
+                            model: shape.clone(),
+                            position: pos,
+                            rotation: rot,
+                            breakaway,
+                        },
+                    );
+                }
+            };
             if stf_def.window || stf_def.breakaway {
+                shot_body(true);
                 bsp_breakaways[placement_idx] = stf_def.bsp_collision;
                 let (boxes, _, _, _, _, _) =
                     extract_mesh_tris_and_coll_boxes(&model, &[], pos, rot, false, false, false);
@@ -1587,6 +1625,7 @@ impl SimWorld {
                 || file_low.contains("tnl") && !pole;
             // Poles have a handler of their own.
             if !use_mesh_collision {
+                shot_body(false);
                 if pole {
                     solid_poles.insert(placement_idx as u32);
                 } else {
@@ -1885,6 +1924,7 @@ impl SimWorld {
             prop_audio,
             probe_excluded,
             bsp_breakaways,
+            shot_bodies,
             solid_boxes,
             solid_poles,
             box_props,
@@ -2649,10 +2689,14 @@ impl SimWorld {
         let excluded = |id: Option<u32>| {
             probe && id.is_some_and(|i| self.probe_excluded.get(i as usize) == Some(&true))
         };
+        let shot = owner.is_some();
         let delta = to - from;
         let mut first = f32::INFINITY;
         let mut prop = None;
         let mut normal = Vec3::ZERO;
+        if let Some((t, id, face)) = self.shot_body_hit(from, to, false).filter(|_| shot) {
+            (first, prop, normal) = (t, Some(id), face);
+        }
         for (b, id) in self
             .box_colliders
             .iter()
@@ -2669,7 +2713,7 @@ impl SimWorld {
                     .filter_map(|(&id, b)| (Some(id) != owner).then_some((b, None))),
             )
         {
-            if excluded(id) {
+            if excluded(id) || shot && id.is_some_and(|i| self.shot_bodies.contains_key(&i)) {
                 continue;
             }
             if let Some((lo, hi)) = box_interval(
@@ -2706,7 +2750,7 @@ impl SimWorld {
                     continue;
                 }
                 let t = (tri.a - from).dot(tri.normal) / denom;
-                if t >= first || !(0. ..=1.).contains(&t) {
+                if t >= first || !(0. ..=1.).contains(&t) || shot && shots::hits_back(delta, tri) {
                     continue;
                 }
                 let point = from + delta * t;
@@ -2749,15 +2793,10 @@ impl SimWorld {
             .solid_ray_except(from, to, Some(owner), false)
             .map(|(t, id, normal)| (t, id, Some(normal)));
         let delta = to - from;
-        if let Some((t, p)) = self.breakaway_contact(from, to)
+        if let Some((t, id, normal)) = self.breakaway_contact(from, to)
             && first.is_none_or(|h| t < h.0)
         {
-            let local = p.inv_rotation * (from + delta * t - p.center);
-            first = Some((
-                t,
-                Some(p.prop_id),
-                Some(p.rotation * box_normal(local, p.half_extents)),
-            ));
+            first = Some((t, Some(id), Some(normal)));
         }
         // Retail MRM tiles have two 16 m cells per axis. Between cell edges
         // and diagonals, the height difference along the ray is linear.
@@ -3464,10 +3503,10 @@ impl SimWorld {
     // their local bounds so a fast bullet cannot pass between tick samples.
     pub(crate) fn breakaway_hit(&self, from: Vec3, to: Vec3) -> Option<Vec3> {
         self.breakaway_contact(from, to)
-            .map(|(t, _)| from.lerp(to, t))
+            .map(|(t, ..)| from.lerp(to, t))
     }
 
-    fn breakaway_contact(&self, from: Vec3, to: Vec3) -> Option<(f32, &BreakableProp)> {
+    fn breakaway_contact(&self, from: Vec3, to: Vec3) -> Option<(f32, u32, Vec3)> {
         let delta = to - from;
         let reach = delta.xz().length();
         self.breakables
@@ -3475,6 +3514,7 @@ impl SimWorld {
             .filter_map(|p| {
                 if p.broken
                     || p.weapon_only
+                    || self.shot_bodies.contains_key(&p.prop_id)
                     || (from - p.center).xz().length_squared()
                         > (p.bounding_radius_xz + reach).powi(2)
                 {
@@ -3485,8 +3525,12 @@ impl SimWorld {
                     p.inv_rotation * delta,
                     p.half_extents,
                 )?;
-                (exit >= 0. && enter <= 1.).then_some((enter.max(0.), p))
+                let t = enter.max(0.);
+                let local = p.inv_rotation * (from + delta * t - p.center);
+                let normal = p.rotation * box_normal(local, p.half_extents);
+                (exit >= 0. && enter <= 1.).then_some((t, p.prop_id, normal))
             })
+            .chain(self.shot_body_hit(from, to, true))
             .min_by(|a, b| a.0.total_cmp(&b.0))
     }
 
