@@ -82,14 +82,8 @@ impl UndergroundLightingConfig {
             ceiling_y - 6.0
         };
 
-        // The same holds for the light's colour: undoing the curve there made m12 deep orange.
-        let light_color = |[r, g, b]: [u8; 3]| {
-            if hdr_mode {
-                Color::srgb_u8(r, g, b)
-            } else {
-                Color::linear_rgb(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0)
-            }
-        };
+        // The colour does need the curve, as a picture from 1999 of the red ground at Area 49 shows.
+        let light_color = |[r, g, b]: [u8; 3]| Color::srgb_u8(r, g, b);
         let surface_ambient_color = light_color(light.color_rgb);
         // Classic lights like the original: picture * (ambient + diffuse * (N·L)²), both limited
         // to 0..1 (0x10117510). Old pictures of m10's sand (136-154 of 175) fit this as it is,

@@ -2833,7 +2833,6 @@ pub struct DecoyVisual {
 pub struct ExplosionFlash {
     pub age: f32,
     pub max_age: f32,
-    pub max_radius: f32,
 }
 
 #[derive(Component)]
@@ -8896,9 +8895,9 @@ pub fn sync_sim_visuals_system(
         if exp.age >= exp.max_age {
             commands.entity(e).despawn();
         } else {
+            // 0x1018c370 shows the flash in the size it was made.
             let t = exp.age / exp.max_age;
-            let s = (0.35 + t * exp.max_radius).max(0.2);
-            tf.scale = Vec3::splat(s);
+            tf.scale = Vec3::splat(0.7 + 0.3 * t);
         }
     }
     sim_res.own_wreck = own_wreck;
@@ -10469,11 +10468,6 @@ pub fn spawn_sbx_vfx_system(
             commands.entity(ent).insert(ExplosionFlash {
                 age: 0.0,
                 max_age: 0.085,
-                max_radius: match kind {
-                    2 => 1.85,
-                    1 => 1.35,
-                    _ => 0.95,
-                },
             });
         }
     }
@@ -11360,6 +11354,7 @@ pub fn follow_ped_eye_system(
 pub fn step_flying_debris_system(
     mut commands: Commands,
     time: Res<Time>,
+    sim: Option<Res<ActiveSim>>,
     mut q: Query<(Entity, &mut FlyingDebris, &mut Transform)>,
 ) {
     let dt = time.delta_secs().min(0.05);
@@ -11379,7 +11374,16 @@ pub fn step_flying_debris_system(
         if ang_step.length_squared() > 1e-6 {
             tf.rotation = (Quat::from_scaled_axis(ang_step) * tf.rotation).normalize();
         }
-        if tf.translation.y < debris.floor_y + 0.12 {
+        // 0x1006cf1e: the ground is looked up anew below every piece, or it floats beside a hill.
+        if debris.velocity != Vec3::ZERO
+            && let Some(sim) = &sim
+        {
+            debris.floor_y = wrecks::floor(&sim.session, tf.translation);
+        }
+        if tf.translation.y < debris.floor_y + 0.12 && debris.velocity.y > 0.0 {
+            // 0x1006cf57: a hillside turns it back.
+            (debris.velocity.x, debris.velocity.z) = (-debris.velocity.x, -debris.velocity.z);
+        } else if tf.translation.y < debris.floor_y + 0.12 {
             tf.translation.y = debris.floor_y + 0.12;
             // Retail 0x1006cf2f..0x1006d038: multiply vertical speed by -0.5; halt movement and
             // switch chunk emitter to residual smoke-only (0x1006d02e -> 0x1006d340) below 5.0 m/s.

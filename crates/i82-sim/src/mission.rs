@@ -1334,6 +1334,56 @@ impl MissionRuntime {
         }
     }
 
+    /// 0x10079b37: mines and exploding cars hurt the guns nearby, measured from their pivot.
+    /// A shot has already seen to that itself.
+    pub(crate) fn blast_artillery(
+        &mut self,
+        world: &mut SimWorld,
+        blasts: &[crate::weapons::BlastSource],
+        events: &mut Vec<SimEvent>,
+    ) {
+        for blast in blasts.iter().filter(|b| b.props) {
+            let Some(&SimEvent::Explosion {
+                position, radius, ..
+            }) = events.get(blast.event)
+            else {
+                continue;
+            };
+            for (&id, gun) in &mut self.artillery {
+                let name = &self.script.objects[id as usize];
+                let d2 = position.distance_squared(gun.position);
+                let damage = blast.damage * crate::weapons::blast_factor(blast.class, d2, radius);
+                if damage <= 0.0
+                    || gun.is_dead()
+                    || gun.shooter.cheat_invincible
+                    || self.invincible_actors.contains(name)
+                {
+                    continue;
+                }
+                events.push(SimEvent::VehicleHit {
+                    target_id: gun.owner_id(),
+                    attacker_id: blast.owner.unwrap_or(0),
+                    damage,
+                    position: gun.position,
+                    weapon_class: blast.class,
+                    from_handgun: false,
+                    person: false,
+                });
+                if gun.shooter.apply_actor_damage(damage, blast.event as u32) {
+                    gun.retire(world);
+                    self.actor_orders.remove(name);
+                    events.push(SimEvent::VehicleDestroyed {
+                        target_id: gun.owner_id(),
+                        attacker_id: blast.owner,
+                        position: gun.position,
+                        message: format!("{name} destroyed!"),
+                        on_foot: false,
+                    });
+                }
+            }
+        }
+    }
+
     pub(crate) fn fire_artillery(
         &mut self,
         vehicles: &[VehicleState],
@@ -4003,6 +4053,8 @@ mod tests {
                                 b.center - dir * (b.half_extents.z + 3.) - Vec3::Y;
                             sim.pedestrian.velocity = Vec3::ZERO;
                             sim.pedestrian.yaw = dir.x.atan2(dir.z);
+                            // Nobody dodges for this walk, and the guards do hit.
+                            sim.pedestrian.health = 3000.;
                             cmd.pedestrian.fire_handgun = true;
                         }
                         2600 => {

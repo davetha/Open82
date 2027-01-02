@@ -1783,7 +1783,7 @@ impl SimSession {
         );
         let (mut wpns, mut specs, mut contact) =
             self.catalog.build_session_loadout(&vdf, false, arena);
-        number_hidden_mounts(&spec, &mut wpns);
+        number_repeated_mounts(&spec, &mut wpns);
         apply_map_restrictions(
             &self.world.restrictions,
             &mut spec,
@@ -2873,7 +2873,7 @@ impl SimSession {
             sbx_model.as_ref(),
         );
         let (mut wpns, mut specs, mut contact) = self.catalog.build_loadout(&vdf, false);
-        number_hidden_mounts(&spec, &mut wpns);
+        number_repeated_mounts(&spec, &mut wpns);
         apply_map_restrictions(
             &self.world.restrictions,
             &mut spec,
@@ -3022,6 +3022,22 @@ impl SimSession {
                         *save_debt = 0;
                     }
                 }
+                // The host saw the gate we have just passed a moment later. Going back to it would
+                // count it, and maybe the finish, twice.
+                let race = self.mode_runtime.race.as_ref();
+                let passed = race.and_then(|race| race.passed_at.get(&vid));
+                let gate_age = passed.map_or(f32::MAX, |at| self.mode_runtime.match_time - at);
+                let ours = race.map(|race| {
+                    let gates = race.checkpoints.len().max(1);
+                    let at = |laps: u32, next: usize| laps as usize * gates + next;
+                    at(r.laps, r.next_checkpoint) == at(laps, next_cp) + 1
+                });
+                let (score, laps, next_cp) = if ours == Some(true) && (0.0..1.5).contains(&gate_age)
+                {
+                    (r.score, r.laps, r.next_checkpoint)
+                } else {
+                    (score, laps, next_cp)
+                };
                 r.score = score;
                 r.kills = kills;
                 r.deaths = deaths;
@@ -7231,6 +7247,9 @@ impl SimSession {
             }
         }
         self.hurt_mission_people(before_vm, &blasts, false);
+        if let Some(rt) = &mut self.mission_runtime {
+            rt.blast_artillery(&mut self.world, &blasts, &mut self.events);
+        }
         if let Some(rt) = &self.mission_runtime {
             self.remote_pedestrians = rt.people();
         }
@@ -8808,12 +8827,9 @@ fn mount_group(mount: &str) -> &str {
     mount.split_once('#').map_or(mount, |(group, _)| group)
 }
 
-// Both aircraft repeat Front and Top, and crobot lists Top_Turret four
-// times. Resolve the physical dummy without breaking grouped fire.
-fn number_hidden_mounts(spec: &VehiclePhysicsSpec, slots: &mut [WeaponSlot]) {
-    if !spec.is_hidden() {
-        return;
-    }
+// Many cars list Front or Top twice, and crobot lists Top_Turret four times. Every gun fires
+// from the place it is drawn at, without breaking grouped fire.
+fn number_repeated_mounts(spec: &VehiclePhysicsSpec, slots: &mut [WeaponSlot]) {
     let mut front = 0;
     let mut top = 0;
     for slot in slots {
@@ -8823,7 +8839,9 @@ fn number_hidden_mounts(spec: &VehiclePhysicsSpec, slots: &mut [WeaponSlot]) {
             _ => continue,
         };
         *index += 1;
-        slot.mount.push_str(&format!("#{index}"));
+        if *index > 1 || spec.is_hidden() {
+            slot.mount.push_str(&format!("#{index}"));
+        }
     }
 }
 
@@ -8964,7 +8982,7 @@ fn load_session_vehicle(
             );
             let (mut wpns, specs, contact_bonus) =
                 catalog.build_session_loadout(&vdf, ensure_starter_kit, arena);
-            number_hidden_mounts(&spec, &mut wpns);
+            number_repeated_mounts(&spec, &mut wpns);
             return (spec, wpns, specs, contact_bonus);
         }
     }

@@ -5119,6 +5119,7 @@ fn render_chassis_screen(
                     flex_direction: FlexDirection::Column,
                     row_gap: Val::Px(2.0),
                     flex_grow: 1.0,
+                    min_width: Val::Px(0.0),
                     overflow: Overflow::clip(),
                     ..default()
                 },
@@ -5153,6 +5154,10 @@ fn render_chassis_screen(
             commands.spawn((
                 ChildOf(card),
                 Text::new("ACTIVE"),
+                Node {
+                    flex_shrink: 0.0,
+                    ..default()
+                },
                 TextFont {
                     font_size: FontSize::Px(9.5),
                     ..default()

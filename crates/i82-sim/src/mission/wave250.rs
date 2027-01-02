@@ -1077,3 +1077,95 @@ fn wave350_a_walking_bot_outlives_its_host_and_changes_sides_whole() {
     assert_eq!(bot.team, 2);
     assert_eq!(guest.bots_on_foot[0].ped.driver_team, Some(2));
 }
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave351_a_guest_passes_the_last_gate_once() {
+    let mut sim = load(GameMode::Race);
+    sim.set_local_peer_id(Some(7));
+    join(&mut sim, 9, "Skeeter");
+    let gates = sim.mode_runtime.race.as_ref().unwrap().checkpoints.len();
+    let last = *(sim.mode_runtime.race.as_ref().unwrap().checkpoints)
+        .last()
+        .unwrap();
+    let row = |sim: &SimSession| {
+        let rows = &sim.mode_runtime.scores;
+        let r = rows.iter().find(|r| r.vehicle_id == 1).unwrap();
+        (r.laps, r.next_checkpoint)
+    };
+    let rows = &mut sim.mode_runtime.scores;
+    (rows.iter_mut().find(|r| r.vehicle_id == 1))
+        .unwrap()
+        .next_checkpoint = gates - 1;
+    sim.vehicles[0].position = last;
+    sim.step(FIXED_DT, &PlayerCommand::default());
+    assert_eq!(row(&sim), (1, 0));
+    // The host has not seen it yet, and says so for a moment.
+    let hear = |sim: &mut SimSession, after: f32| {
+        let time = sim.mode_runtime.match_time + after;
+        let late = [(7, 0, 0, 0, 0, 0, 0, gates - 1, 0, 0, 0, 0)];
+        sim.apply_authoritative_mode_sync([0; 5], &[], None, 0., false, Some(time), &late);
+    };
+    hear(&mut sim, 0.3);
+    assert_eq!(row(&sim), (1, 0));
+    // Whoever it never counted for goes back after all.
+    hear(&mut sim, 3.);
+    assert_eq!(row(&sim), (0, gates - 1));
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave351_every_gun_fires_from_where_it_is_drawn() {
+    let sim = load(GameMode::KillFest);
+    let car = &sim.vehicles[0].spec;
+    assert!(!car.is_hidden());
+    let at = |mount: &str| -> Vec<Vec3> {
+        (sim.vehicle_weapons[0].iter())
+            .filter(|w| w.mount.starts_with(mount))
+            .map(|w| car.mount_local(&w.mount, false))
+            .collect()
+    };
+    let tops = at("Top");
+    assert!(tops.len() >= 2, "{tops:?}");
+    assert!(tops[0].x * tops[1].x < 0., "{tops:?}");
+}
+
+/// 0x10079b37 measures from the pivot of the gun and leaves no kind of actor out.
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave351_an_exploding_car_hurts_the_bunker_next_to_it() {
+    use crate::weapons::BlastSource;
+    let mut sim = crate::tests::load_test_session_mode("t14", GameMode::KillFest, true).unwrap();
+    let rt = sim.mission_runtime.as_mut().unwrap();
+    rt.invincible_actors.clear();
+    let (&id, gun) = rt.artillery.iter().next().unwrap();
+    let (at, full) = (gun.position, gun.shooter.armor + gun.shooter.internal);
+    let blast = |props| BlastSource {
+        event: 0,
+        owner: Some(1),
+        damage: 2500.,
+        scripted: false,
+        class: WeaponClass::Rocket,
+        props,
+        struck: None,
+    };
+    for (props, want) in [(false, 0.), (true, 1600.)] {
+        let mut events = vec![SimEvent::Explosion {
+            position: at + Vec3::X * 4.5,
+            radius: 7.5,
+            look: crate::weapons::BlastLook::Ring,
+        }];
+        rt.blast_artillery(&mut sim.world, &[blast(props)], &mut events);
+        let hit: f32 = (events.iter())
+            .filter_map(|e| match e {
+                SimEvent::VehicleHit {
+                    target_id, damage, ..
+                } if *target_id == rt.artillery[&id].owner_id() => Some(*damage),
+                _ => None,
+            })
+            .sum();
+        assert!((hit - want).abs() < 1., "{hit}");
+    }
+    let gun = &rt.artillery[&id].shooter;
+    assert!(gun.armor + gun.internal < full);
+}
