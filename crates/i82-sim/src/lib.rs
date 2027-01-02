@@ -515,6 +515,8 @@ pub struct SimSession {
     pub remote_vehicle_ids: Vec<u32>,
     pub(crate) arena_fence: fence::ArenaFence,
     remote_generations: std::collections::HashMap<u32, u64>,
+    /// Players whose car file has not arrived, and for how long they have driven the plain car.
+    stand_ins: std::collections::BTreeMap<u32, f32>,
     pub remote_smoothing_enabled: bool,
     remote_pose_targets: std::collections::HashMap<u32, RemotePoseTarget>,
     /// Another player's car this player has asked for, and until when to wait for the answer.
@@ -1366,6 +1368,7 @@ impl SimSession {
             remote_vehicle_ids: Vec::new(),
             arena_fence: Default::default(),
             remote_generations: Default::default(),
+            stand_ins: Default::default(),
             remote_smoothing_enabled: false,
             remote_pose_targets: Default::default(),
             wanted_car: None,
@@ -2051,6 +2054,7 @@ impl SimSession {
                     // score and any carried objective, but restore a drivable local loadout.
                     self.remote_vehicle_ids.retain(|&remote| remote != id);
                     self.remote_generations.remove(&id);
+                    self.stand_ins.remove(&id);
                     let driver = roster
                         .get_or_insert_with(|| roster::load(&self.world.level_name, vfs))
                         .get(slot);
@@ -2611,6 +2615,7 @@ impl SimSession {
         );
         if let Some(idx) = self.vehicles.iter().position(|v| v.id == vehicle_id) {
             Self::replace_remote_spec(&mut self.vehicles[idx], spec);
+            self.stand_ins.remove(&vehicle_id);
             self.vehicles[idx].stock_build = false;
             self.vehicles[idx].build_text = Some(vdf_text.into());
             self.vehicles[idx].contact_damage_bonus = contact;
@@ -2967,6 +2972,28 @@ impl SimSession {
         if let Some(sel) = selected_weapon {
             let max_idx = self.vehicle_weapons[idx].len().saturating_sub(1);
             v.weapon_selection.selected = (sel as usize).min(max_idx);
+        }
+    }
+
+    /// Says so when another player is seen and shot at in the wrong car.
+    fn step_stand_ins(&mut self, dt: f32) {
+        const PATIENCE: f32 = 15.;
+        let mut late = Vec::new();
+        self.stand_ins.retain(|&id, age| {
+            *age += dt;
+            if *age >= PATIENCE {
+                late.push(id);
+            }
+            *age < PATIENCE
+        });
+        for id in late {
+            if let Some(v) = self.vehicles.iter().find(|v| v.id == id) {
+                let line = format!(
+                    "The car of {} did not load. A plain Lightning stands in for it.",
+                    v.driver_name
+                );
+                self.push_feed(line);
+            }
         }
     }
 
@@ -4037,6 +4064,7 @@ impl SimSession {
                 self.vehicle_weapons[idx].clear();
                 self.vehicle_specials[idx].clear();
                 v.spec.vdf_file = clean_vdf;
+                self.stand_ins.insert(vehicle_id, 0.);
             }
             let smooth = self.remote_smoothing_enabled
                 && !respawned
@@ -4129,6 +4157,7 @@ impl SimSession {
         self.vehicles.push(v);
         self.vehicle_weapons.push(Vec::new());
         self.vehicle_specials.push(Vec::new());
+        self.stand_ins.insert(vehicle_id, 0.);
         if !self.remote_vehicle_ids.contains(&vehicle_id) {
             self.remote_vehicle_ids.push(vehicle_id);
             // A delayed asset can outlive the entire arena. Only uniqueness
@@ -4155,6 +4184,7 @@ impl SimSession {
             });
         self.remote_vehicle_ids.retain(|&id| id != vehicle_id);
         self.remote_generations.remove(&vehicle_id);
+        self.stand_ins.remove(&vehicle_id);
         self.remote_pedestrians.retain(|p| p.peer_id != vehicle_id);
         self.balance_mp_bots();
         self.mode_runtime.disconnect_row(vehicle_id);
@@ -5927,6 +5957,7 @@ impl SimSession {
 
         // Retail NM1: advance smooth remote vehicle & pedestrian pose interpolation/extrapolation.
         self.step_remote_pose_smoothing(dt);
+        self.step_stand_ins(dt);
 
         // Retail NH4: track player engine on/off transition timestamp for HUD power fade.
         if let Some(pidx) = self.player_vehicle_index() {

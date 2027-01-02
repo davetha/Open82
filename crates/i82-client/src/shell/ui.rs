@@ -1810,7 +1810,7 @@ fn render_header(commands: &mut Commands, parent: Entity, shell: &ShellState) {
         TextColor(C_AMBER),
     ));
     let hint = if shell.rebinding_key.is_some() {
-        "PRESS ANY KEY TO BIND (ESC CANCELS)"
+        "PRESS A KEY OR THE RIGHT OR MIDDLE MOUSE BUTTON (ESC CANCELS)"
     } else if shell.rebinding_pad.is_some() {
         "PRESS A CONTROLLER BUTTON (ESC CANCELS)"
     } else if shell.focused_field.is_some() {

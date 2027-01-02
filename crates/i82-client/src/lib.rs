@@ -121,6 +121,7 @@ pub mod ground_strips;
 pub mod knocked;
 mod lost_blast;
 mod lost_plants;
+mod mouse_keys;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native_dialog;
 pub mod pad_map;
@@ -548,6 +549,8 @@ pub struct ActiveSim {
     pub fresh: bool,
     /// Enter was pressed on the finished match: show the results now.
     pub results_now: bool,
+    /// Held still by the pause key.
+    pub frozen: bool,
     pub cam_mode: CameraMode,
     /// Which of the four F4 views is showing.
     pub cinematic_view: u8,
@@ -679,6 +682,8 @@ pub struct KeyBindings {
     pub view_last: KeyCode,
     pub view_farther: KeyCode,
     pub view_nearer: KeyCode,
+    /// Stands still without a menu, alone only (0x100d7e9a).
+    pub pause: KeyCode,
 }
 
 impl Default for KeyBindings {
@@ -737,6 +742,7 @@ impl Default for KeyBindings {
             view_last: KeyCode::Comma,
             view_farther: KeyCode::NumpadAdd,
             view_nearer: KeyCode::NumpadSubtract,
+            pause: KeyCode::Pause,
         }
     }
 }
@@ -799,6 +805,7 @@ impl KeyBindings {
             view_last: KeyCode::Comma,
             view_farther: KeyCode::NumpadAdd,
             view_nearer: KeyCode::NumpadSubtract,
+            pause: KeyCode::Pause,
         }
     }
 }
@@ -831,11 +838,14 @@ key_names! {
     Backslash Digit0 Digit1 Digit2 Digit3 Digit4 Digit5 Digit6 Digit7 Digit8 Digit9 Minus Equal
     F1 F2 F3 F4 F5 F6 F7 Delete End PageDown Escape F8 F9 F10 F11 F12 Insert Home PageUp
     Backspace CapsLock NumLock ScrollLock Pause PrintScreen NumpadMultiply NumpadDivide
-    NumpadEqual NumpadComma Backquote IntlBackslash SuperLeft SuperRight ContextMenu
+    F21 F22 F23 F24 NumpadEqual NumpadComma Backquote IntlBackslash SuperLeft SuperRight ContextMenu
 }
 
 /// What is printed on the key: "W", "Left Shift", "Up Arrow".
 pub fn key_label(code: KeyCode) -> String {
+    if let Some(button) = mouse_keys::label(code) {
+        return button.into();
+    }
     let name = format!("{code:?}");
     let plain = name.trim_start_matches("Key").trim_start_matches("Digit");
     for side in ["Left", "Right"] {
@@ -1017,12 +1027,15 @@ impl KeyBindings {
         if let Some(k) = get("view_nearer") {
             self.view_nearer = k;
         }
+        if let Some(k) = get("pause") {
+            self.pause = k;
+        }
     }
 
     pub fn to_json(&self) -> String {
         let f = |k: KeyCode| keycode_to_name(k).unwrap_or("KeyW");
         format!(
-            "{{\n  \"accelerate\": \"{}\",\n  \"brake\": \"{}\",\n  \"steer_left\": \"{}\",\n  \"steer_right\": \"{}\",\n  \"handbrake\": \"{}\",\n  \"fire\": \"{}\",\n  \"use_special\": \"{}\",\n  \"cycle_weapon\": \"{}\",\n  \"cycle_special\": \"{}\",\n  \"group_weapons\": \"{}\",\n  \"target_enemy\": \"{}\",\n  \"target_friendly\": \"{}\",\n  \"handgun\": \"{}\",\n  \"horn\": \"{}\",\n  \"exit_enter\": \"{}\",\n  \"map\": \"{}\",\n  \"start_engine\": \"{}\",\n  \"headlights\": \"{}\",\n  \"poetry\": \"{}\",\n  \"respawn\": \"{}\",\n  \"mute_audio\": \"{}\",\n  \"ped_roll_left\": \"{}\",\n  \"ped_roll_right\": \"{}\",\n  \"hardpoint_1\": \"{}\",\n  \"hardpoint_2\": \"{}\",\n  \"hardpoint_3\": \"{}\",\n  \"hardpoint_4\": \"{}\",\n  \"hardpoint_5\": \"{}\",\n  \"hardpoint_6\": \"{}\",\n  \"special_1\": \"{}\",\n  \"special_2\": \"{}\",\n  \"special_3\": \"{}\",\n  \"special_4\": \"{}\",\n  \"special_5\": \"{}\",\n  \"view_interior\": \"{}\",\n  \"view_chase\": \"{}\",\n  \"view_target\": \"{}\",\n  \"view_cinematic\": \"{}\",\n  \"look_left\": \"{}\",\n  \"look_right\": \"{}\",\n  \"look_back\": \"{}\",\n  \"show_scores\": \"{}\",\n  \"chat\": \"{}\",\n  \"team_chat\": \"{}\",\n  \"binoculars\": \"{}\",\n  \"view_next\": \"{}\",\n  \"view_last\": \"{}\",\n  \"view_farther\": \"{}\",\n  \"view_nearer\": \"{}\"\n}}\n",
+            "{{\n  \"accelerate\": \"{}\",\n  \"brake\": \"{}\",\n  \"steer_left\": \"{}\",\n  \"steer_right\": \"{}\",\n  \"handbrake\": \"{}\",\n  \"fire\": \"{}\",\n  \"use_special\": \"{}\",\n  \"cycle_weapon\": \"{}\",\n  \"cycle_special\": \"{}\",\n  \"group_weapons\": \"{}\",\n  \"target_enemy\": \"{}\",\n  \"target_friendly\": \"{}\",\n  \"handgun\": \"{}\",\n  \"horn\": \"{}\",\n  \"exit_enter\": \"{}\",\n  \"map\": \"{}\",\n  \"start_engine\": \"{}\",\n  \"headlights\": \"{}\",\n  \"poetry\": \"{}\",\n  \"respawn\": \"{}\",\n  \"mute_audio\": \"{}\",\n  \"ped_roll_left\": \"{}\",\n  \"ped_roll_right\": \"{}\",\n  \"hardpoint_1\": \"{}\",\n  \"hardpoint_2\": \"{}\",\n  \"hardpoint_3\": \"{}\",\n  \"hardpoint_4\": \"{}\",\n  \"hardpoint_5\": \"{}\",\n  \"hardpoint_6\": \"{}\",\n  \"special_1\": \"{}\",\n  \"special_2\": \"{}\",\n  \"special_3\": \"{}\",\n  \"special_4\": \"{}\",\n  \"special_5\": \"{}\",\n  \"view_interior\": \"{}\",\n  \"view_chase\": \"{}\",\n  \"view_target\": \"{}\",\n  \"view_cinematic\": \"{}\",\n  \"look_left\": \"{}\",\n  \"look_right\": \"{}\",\n  \"look_back\": \"{}\",\n  \"show_scores\": \"{}\",\n  \"chat\": \"{}\",\n  \"team_chat\": \"{}\",\n  \"binoculars\": \"{}\",\n  \"view_next\": \"{}\",\n  \"view_last\": \"{}\",\n  \"view_farther\": \"{}\",\n  \"view_nearer\": \"{}\",\n  \"pause\": \"{}\"\n}}\n",
             f(self.accelerate),
             f(self.brake),
             f(self.steer_left),
@@ -1072,6 +1085,7 @@ impl KeyBindings {
             f(self.view_last),
             f(self.view_farther),
             f(self.view_nearer),
+            f(self.pause),
         )
     }
 
@@ -3541,6 +3555,7 @@ pub fn spawn_playable_arena(
             session: sim,
             fresh: true,
             results_now: false,
+            frozen: false,
             cam_mode,
             accumulator: 0.0,
             arena_root: root,
@@ -4467,12 +4482,16 @@ pub fn step_simulation_system(
             ),
         >,
     ),
-    (hud_state, hud_opts, shell_state): (
+    (hud_state, hud_opts, shell_state, touches, mut touched): (
         Option<ResMut<HudState>>,
         Option<Res<i82_ui::HudDisplayOptions>>,
         Option<Res<crate::shell::state::ShellState>>,
+        Res<Touches>,
+        // A finger has been on the screen, so the hint names a tap instead of a key.
+        Local<bool>,
     ),
 ) {
+    *touched |= touches.any_just_pressed();
     let Some(mut sim_res) = active_sim else {
         #[cfg(target_arch = "wasm32")]
         {
@@ -4487,7 +4506,12 @@ pub fn step_simulation_system(
         return;
     };
     let menu_open = shell_state.as_deref().is_some_and(|s| s.open);
-    if menu_open && sim_res.session.local_peer_id.is_none() {
+    let alone = sim_res.session.local_peer_id.is_none();
+    if !menu_open && keys.just_pressed(sim_res.keybindings.pause) {
+        sim_res.frozen = !sim_res.frozen;
+    }
+    sim_res.frozen &= alone;
+    if alone && (menu_open || sim_res.frozen) {
         // P1-24: Silence active vehicle/world/weapon loops while paused in solo menu, and
         // immediately propagate live Music/SFX volume and Master Mute changes from Options.
         #[cfg(not(target_arch = "wasm32"))]
@@ -4976,8 +5000,10 @@ pub fn step_simulation_system(
     pending.punch |= cmd.pedestrian.punch;
 
     let over = sim_res.session.mode_runtime.match_over;
-    sim_res.results_now =
-        over && (sim_res.results_now || (!typing_chat && keys.just_pressed(KeyCode::Enter)));
+    sim_res.results_now = over
+        && (sim_res.results_now
+            || touches.any_just_pressed()
+            || (!typing_chat && keys.just_pressed(KeyCode::Enter)));
     let fire_button = sim_res.gamepad_input.is_some_and(|g| g.4);
     sim_res.scene.other_keys(
         keys.just_pressed(KeyCode::Space) || keys.just_pressed(KeyCode::Enter),
@@ -6996,7 +7022,8 @@ pub fn step_simulation_system(
             .unwrap_or(0);
         if rem > 0 {
             // The winner already stands in the message line above.
-            snap.mode_banner = format!("Results in {rem}s [Enter]");
+            let skip = if *touched { "Tap" } else { "Enter" };
+            snap.mode_banner = format!("Results in {rem}s [{skip}]");
         }
     }
     apply_on_foot_scoreboard_labels(
@@ -13308,6 +13335,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
         }),
         ..default()
     }))
+    .add_plugins(mouse_keys::plugin)
     .add_plugins((
         DrivingHudPlugin,
         RearViewMirrorPlugin,
@@ -16997,6 +17025,7 @@ mod wasm_entry {
                 })
                 .disable::<bevy::audio::AudioPlugin>(),
         )
+        .add_plugins(crate::mouse_keys::plugin)
         .add_plugins((
             DrivingHudPlugin,
             RearViewMirrorPlugin,

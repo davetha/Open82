@@ -609,12 +609,10 @@ fn shell_input_system(
             shell.status_message = Some(if let Some(problem) = unsaved {
                 problem
             } else if let Some(other) = swapped {
-                format!(
-                    "Bound {bind_label} to {:?} (swapped with {other})",
-                    ev.key_code
-                )
+                let key = crate::key_label(ev.key_code);
+                format!("Bound {bind_label} to {key} (swapped with {other})")
             } else {
-                format!("Bound {bind_label} to {:?}", ev.key_code)
+                format!("Bound {bind_label} to {}", crate::key_label(ev.key_code))
             });
             shell.rebinding_key = None;
             shell.dirty = true;

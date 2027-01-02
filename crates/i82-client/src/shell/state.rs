@@ -516,6 +516,7 @@ pub const KEYBIND_LABELS: &[(&str, &str)] = &[
     ("view_last", "View Last Car (Lost Features)"),
     ("view_farther", "Chase View Farther (Lost Features)"),
     ("view_nearer", "Chase View Nearer (Lost Features)"),
+    ("pause", "Pause"),
 ];
 
 pub fn get_keybind(kb: &KeyBindings, id: &str) -> KeyCode {
@@ -569,6 +570,7 @@ pub fn get_keybind(kb: &KeyBindings, id: &str) -> KeyCode {
         "view_last" => kb.view_last,
         "view_farther" => kb.view_farther,
         "view_nearer" => kb.view_nearer,
+        "pause" => kb.pause,
         _ => KeyCode::Unidentified(bevy::input::keyboard::NativeKeyCode::Unidentified),
     }
 }
@@ -624,6 +626,7 @@ fn assign_keybind_raw(kb: &mut KeyBindings, id: &str, code: KeyCode) {
         "view_last" => kb.view_last = code,
         "view_farther" => kb.view_farther = code,
         "view_nearer" => kb.view_nearer = code,
+        "pause" => kb.pause = code,
         _ => {}
     }
 }

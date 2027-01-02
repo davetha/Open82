@@ -625,3 +625,30 @@ fn nobody_flees_into_the_gorge() {
         }
     }
 }
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn a_car_that_never_loads_is_mentioned_once() {
+    let mut sim = load_test_session_mode("m10", GameMode::KillFest, false).unwrap();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+    let vfs = i82_vfs::LocalDirProvider::open(&dir).unwrap();
+    let at = sim.vehicles[0].position + Vec3::X * 20.;
+    for (id, name, car) in [(55, "Zero", "no_such.vdf"), (56, "One", "busstock.vdf")] {
+        let (rot, still) = (Quat::IDENTITY, Vec3::ZERO);
+        sim.upsert_remote_vehicle(id, name.into(), 0, car.into(), at, rot, still, false);
+    }
+    assert!(!sim.try_apply_remote_vdf_by_name(55, "no_such.vdf", &vfs));
+    assert!(sim.try_apply_remote_vdf_by_name(56, "busstock.vdf", &vfs));
+    let mut lines = 0;
+    for _ in 0..80 * 40 {
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        lines += sim
+            .feed
+            .iter()
+            .filter(|l| l.contains("did not load"))
+            .count();
+        assert!(!sim.feed.iter().any(|l| l.contains("car of One")));
+        sim.feed.clear();
+    }
+    assert_eq!(lines, 1);
+}
