@@ -22,7 +22,7 @@ mod wave142;
 pub mod weapons;
 pub mod world;
 
-use glam::{Quat, Vec3};
+use glam::{Quat, Vec2, Vec3};
 use i82_formats::ascii::{
     MsaLevel, SimTextTable, decode_i82_text, parse_cdf, parse_simtext, parse_vdf,
 };
@@ -157,13 +157,35 @@ pub enum RadarBlipKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RadarBlip {
     pub vehicle_id: u32,
+    /// Place on the scope, 1 at its rim.
     pub rel_x: f32,
     pub rel_z: f32,
+    /// The scope draws it; the map draws whatever has a `map_uv`.
+    pub on_scope: bool,
     pub map_uv: Option<[f32; 2]>,
     pub kind: RadarBlipKind,
+    /// What it carries: its colour on the map.
+    pub cargo: Option<RadarBlipKind>,
+    /// 0x1014ea1b: a flag here gets a frame that blinks around the dot.
+    pub flagged: bool,
     pub team: i32,
     pub occupied: bool,
     pub targeted: bool,
+}
+
+/// 0x100b7565: the scope reaches 300 m and spreads out what is near.
+fn scope_point(rel: Vec2) -> Option<Vec2> {
+    let t = rel.length() / 300.;
+    (t < 1.).then(|| rel / 300. * (t * t - 3. * t + 3.))
+}
+
+fn trout_kind(team: i32) -> RadarBlipKind {
+    match team {
+        1 => RadarBlipKind::TroutBlue,
+        2 => RadarBlipKind::TroutRed,
+        3 => RadarBlipKind::TroutGold,
+        _ => RadarBlipKind::TroutGrey,
+    }
 }
 
 /// Separate driver switch, engine request and audible/light-bar output.
@@ -210,6 +232,9 @@ pub struct HudSnapshot {
     pub engine_running: bool,
     #[serde(default)]
     pub engine_state_age_sec: f32,
+    /// Seconds the scope has had power: its sweep stands still without (0x1014e157).
+    #[serde(default)]
+    pub scope_clock: f32,
     #[serde(default)]
     pub ignition_delay: f32,
     pub skidding: bool,
@@ -4742,6 +4767,9 @@ impl SimSession {
         for car in &mut self.vehicles {
             car.match_finished = finished && car.is_player;
             car.cut_noise = (car.cut_noise - dt).max(0.);
+            if car.engine_running {
+                car.scope_clock = (car.scope_clock + dt) % 5.;
+            }
             car.wreck_age = if car.destroyed {
                 car.wreck_age + dt
             } else {
@@ -6817,6 +6845,35 @@ impl SimSession {
         out
     }
 
+    fn scope_walkers(&self) -> impl Iterator<Item = &RemotePedestrian> {
+        let shown = self.local_peer_id.is_some() && self.mode_runtime.mode == GameMode::HotPotato;
+        self.remote_pedestrians.iter().filter(move |_| shown)
+    }
+
+    /// Everyone the player's scope follows now. A newcomer makes it chirp (0x100b70ca).
+    pub fn scope_contacts(&self) -> Option<std::collections::BTreeSet<u32>> {
+        let me = &self.vehicles[self.player_vehicle_index()?];
+        let near = |p| WeaponSlot::in_tracking_range(me.position, p);
+        let cars = (self.vehicles.iter())
+            .filter(|v| {
+                v.id != me.id
+                    && v.occupied
+                    && v.is_active()
+                    && v.engine_running
+                    && v.threats.radar_cloak_timer <= 0.
+                    && near(v.position)
+            })
+            .map(|v| v.id);
+        let bases = (self.mode_runtime.trouts.iter())
+            .filter(|t| near(t.home_pos))
+            .map(|t| 9000 + t.team as u32);
+        let walkers = self
+            .scope_walkers()
+            .filter(|p| near(p.position))
+            .map(|p| p.peer_id);
+        Some(cars.chain(bases).chain(walkers).collect())
+    }
+
     /// Resolve the extended 0x100b6310 query used by the HUD and seekers.
     /// Ordinary target cycling and maintenance call 0x100b61a0 directly.
     pub fn tracking_target_position(
@@ -7193,7 +7250,12 @@ impl SimSession {
         let p_yaw = self.player_yaw();
         let cos_y = p_yaw.cos();
         let sin_y = p_yaw.sin();
-        let radar_range = 260.0_f32;
+        // The port's own marks (the next checkpoint, the mission's goal) wait at the rim.
+        let at_rim = |to: Vec3| {
+            let rel = Vec2::new(to.x - p_pos.x, to.z - p_pos.z);
+            let on = scope_point(rel).unwrap_or_else(|| rel.normalize_or_zero());
+            [on.x * cos_y - on.y * sin_y, on.x * sin_y + on.y * cos_y]
+        };
 
         let p_vid = match self.player_control {
             ControlMode::InVehicle(id) => Some(id),
@@ -7215,50 +7277,36 @@ impl SimSession {
                     && (v.engine_running || !v.occupied)
             })
             .filter_map(|v| {
-                let dx = v.position.x - p_pos.x;
-                let dz = v.position.z - p_pos.z;
-                let rel_fwd = dx * sin_y + dz * cos_y;
-                let rel_right = dx * cos_y - dz * sin_y;
-                let nx = (rel_right / radar_range).clamp(-1.0, 1.0);
-                let nz = (rel_fwd / radar_range).clamp(-1.0, 1.0);
+                let [rel_x, rel_z] = at_rim(v.position);
+                let near = WeaponSlot::in_tracking_range(p_pos, v.position);
                 let map_uv = self.world.world_to_radar_uv(v.position);
-                if map_uv.is_none() && dx * dx + dz * dz > (radar_range * 1.35).powi(2) {
+                if map_uv.is_none() && !near {
                     return None;
                 }
-                // Retail radar parity: tint trout/potato carrier blips with the objective color!
-                let carried_trout_team = self
-                    .mode_runtime
-                    .trouts
-                    .iter()
-                    .find(|t| t.carrier_vehicle_id == Some(v.id))
-                    .map(|t| t.team);
+                let trout = (self.mode_runtime.trouts.iter())
+                    .find(|t| t.carrier_vehicle_id == Some(v.id) && v.occupied)
+                    .map(|t| trout_kind(t.team));
                 let carrying_potato = self
                     .mode_runtime
                     .potato
                     .as_ref()
-                    .is_some_and(|p| p.carrier_vehicle_id == Some(v.id));
-                let kind = if let Some(tt) = carried_trout_team.filter(|_| v.occupied) {
-                    match tt {
-                        1 => RadarBlipKind::TroutBlue,
-                        2 => RadarBlipKind::TroutRed,
-                        3 => RadarBlipKind::TroutGold,
-                        _ => RadarBlipKind::TroutGrey,
-                    }
-                } else if carrying_potato && v.occupied {
-                    RadarBlipKind::HotPotato
-                } else if !v.occupied {
-                    RadarBlipKind::EmptyCar
-                } else if p_team != 0 && v.team == p_team {
-                    RadarBlipKind::Ally
-                } else {
-                    RadarBlipKind::Enemy
-                };
+                    .is_some_and(|p| p.carrier_vehicle_id == Some(v.id) && v.occupied);
                 Some(RadarBlip {
                     vehicle_id: v.id,
-                    rel_x: nx,
-                    rel_z: nz,
+                    rel_x,
+                    rel_z,
+                    // 0x100b61a0 follows drivers: an empty car is on the map only.
+                    on_scope: near && v.occupied,
                     map_uv,
-                    kind,
+                    kind: if !v.occupied {
+                        RadarBlipKind::EmptyCar
+                    } else if p_team != 0 && v.team == p_team {
+                        RadarBlipKind::Ally
+                    } else {
+                        RadarBlipKind::Enemy
+                    },
+                    cargo: trout.or(carrying_potato.then_some(RadarBlipKind::HotPotato)),
+                    flagged: trout.is_some(),
                     team: v.team,
                     occupied: v.occupied,
                     targeted: self.target_lock.targeted_vehicle_id == Some(v.id),
@@ -7266,47 +7314,39 @@ impl SimSession {
             })
             .collect();
 
+        // 0x100b6310 also follows the trout bases, and in an online Hot Potato whoever is on foot.
         for trout in &self.mode_runtime.trouts {
-            if !trout.at_home && trout.carrier_vehicle_id.is_none() {
-                continue;
-            }
-            let dx = trout.position.x - p_pos.x;
-            let dz = trout.position.z - p_pos.z;
-            let rel_fwd = dx * sin_y + dz * cos_y;
-            let rel_right = dx * cos_y - dz * sin_y;
+            let [rel_x, rel_z] = at_rim(trout.home_pos);
             radar_blips.push(RadarBlip {
                 vehicle_id: 9000 + trout.team as u32,
-                rel_x: (rel_right / radar_range).clamp(-1.0, 1.0),
-                rel_z: (rel_fwd / radar_range).clamp(-1.0, 1.0),
-                map_uv: self.world.world_to_radar_uv(trout.position),
-                kind: match trout.team {
-                    1 => RadarBlipKind::TroutBlue,
-                    2 => RadarBlipKind::TroutRed,
-                    3 => RadarBlipKind::TroutGold,
-                    _ => RadarBlipKind::TroutGrey,
-                },
+                rel_x,
+                rel_z,
+                on_scope: WeaponSlot::in_tracking_range(p_pos, trout.home_pos),
+                map_uv: (trout.at_home)
+                    .then(|| self.world.world_to_radar_uv(trout.home_pos))
+                    .flatten(),
+                kind: trout_kind(trout.team),
+                cargo: None,
+                flagged: trout.at_home,
                 team: trout.team,
                 occupied: true,
                 targeted: false,
             });
         }
-
-        if let Some(p) = &self.mode_runtime.potato
-            && p.carrier_vehicle_id.is_some()
-        {
-            let dx = p.position.x - p_pos.x;
-            let dz = p.position.z - p_pos.z;
-            let rel_fwd = dx * sin_y + dz * cos_y;
-            let rel_right = dx * cos_y - dz * sin_y;
+        for walker in self.scope_walkers() {
+            let [rel_x, rel_z] = at_rim(walker.position);
             radar_blips.push(RadarBlip {
-                vehicle_id: 9999,
-                rel_x: (rel_right / radar_range).clamp(-1.0, 1.0),
-                rel_z: (rel_fwd / radar_range).clamp(-1.0, 1.0),
-                map_uv: self.world.world_to_radar_uv(p.position),
-                kind: RadarBlipKind::HotPotato,
-                team: 0,
+                vehicle_id: walker.peer_id,
+                rel_x,
+                rel_z,
+                on_scope: WeaponSlot::in_tracking_range(p_pos, walker.position),
+                map_uv: None,
+                kind: RadarBlipKind::Enemy,
+                cargo: None,
+                flagged: false,
+                team: walker.team,
                 occupied: true,
-                targeted: false,
+                targeted: self.target_lock.targeted_vehicle_id == Some(walker.peer_id),
             });
         }
 
@@ -7324,16 +7364,16 @@ impl SimSession {
                 .unwrap_or(0)
                 % race.checkpoints.len();
             let cp = race.checkpoints[next_cp_idx];
-            let dx = cp.x - p_pos.x;
-            let dz = cp.z - p_pos.z;
-            let rel_fwd = dx * sin_y + dz * cos_y;
-            let rel_right = dx * cos_y - dz * sin_y;
+            let [rel_x, rel_z] = at_rim(cp);
             radar_blips.push(RadarBlip {
                 vehicle_id: 9500,
-                rel_x: (rel_right / radar_range).clamp(-1.0, 1.0),
-                rel_z: (rel_fwd / radar_range).clamp(-1.0, 1.0),
+                rel_x,
+                rel_z,
+                on_scope: true,
                 map_uv: self.world.world_to_radar_uv(cp),
                 kind: RadarBlipKind::RaceCheckpoint,
+                cargo: None,
+                flagged: false,
                 team: 0,
                 occupied: true,
                 targeted: false,
@@ -7345,16 +7385,16 @@ impl SimSession {
             .as_ref()
             .and_then(MissionRuntime::active_beacon)
         {
-            let dx = beacon.x - p_pos.x;
-            let dz = beacon.z - p_pos.z;
-            let rel_fwd = dx * sin_y + dz * cos_y;
-            let rel_right = dx * cos_y - dz * sin_y;
+            let [rel_x, rel_z] = at_rim(beacon);
             radar_blips.push(RadarBlip {
                 vehicle_id: 9600,
-                rel_x: (rel_right / radar_range).clamp(-1.0, 1.0),
-                rel_z: (rel_fwd / radar_range).clamp(-1.0, 1.0),
+                rel_x,
+                rel_z,
+                on_scope: true,
                 map_uv: self.world.world_to_radar_uv(beacon),
                 kind: RadarBlipKind::MissionBeacon,
+                cargo: None,
+                flagged: false,
                 team: 0,
                 occupied: true,
                 targeted: false,
@@ -7468,6 +7508,7 @@ impl SimSession {
                 gear: v.gear,
                 engine_running: v.engine_running,
                 engine_state_age_sec,
+                scope_clock: v.scope_clock,
                 ignition_delay: v.ignition_delay(),
                 skidding: v.skidding,
                 // The potato wrecks a car without touching its armour.
@@ -7546,6 +7587,7 @@ impl SimSession {
                 gear: 0,
                 engine_running: false,
                 engine_state_age_sec: 10.0,
+                scope_clock: 0.,
                 ignition_delay: 0.0,
                 skidding: false,
                 armor_frac: 0.0,

@@ -4465,8 +4465,8 @@ fn update_driving_hud_panels_and_bars(
         if let Some([sx, sy]) = state.target_screen_norm {
             let size = target_box_px(target_overlay.as_deref());
             set_display(&mut lnode, Display::Flex);
-            set_left(&mut lnode, quantise_pct((sx * 100.0).clamp(4.0, 96.0)));
-            set_top(&mut lnode, quantise_pct((sy * 100.0).clamp(4.0, 96.0)));
+            set_left(&mut lnode, quantise_pct(sx * 100.0));
+            set_top(&mut lnode, quantise_pct(sy * 100.0));
             set_width(&mut lnode, quantise_px(size.x));
             set_height(&mut lnode, quantise_px(size.y));
             set_margin(
@@ -5157,20 +5157,25 @@ fn update_driving_hud_images_and_radar(
                 if let Some(h) = &art.radar_sweep {
                     set_image_handle(&mut img_node, h);
                 }
-                let sweep_display =
-                    if snap.control_mode == ControlMode::OnFoot || !snap.engine_running {
-                        Display::None
-                    } else {
-                        Display::Flex
-                    };
+                // 0x1014ec48: the beam grows with the power and is gone half a second after it.
+                let age = snap.engine_state_age_sec;
+                let beam = if snap.engine_running {
+                    (1.8 * age).min(1.0)
+                } else {
+                    1.0 - 2.0 * age
+                };
+                let sweep_display = if snap.control_mode == ControlMode::OnFoot || beam <= 0.0 {
+                    Display::None
+                } else {
+                    Display::Flex
+                };
                 set_display(&mut node, sweep_display);
+                set_image_color(&mut img_node, Color::WHITE.with_alpha(beam.max(0.0)));
                 if sweep_display != Display::None
                     && let Some(mut tf) = maybe_tf
                 {
-                    // H1 (DLL PHYSICS_RE.md §11.2): retail radar sweep is 5.0 s/rev (TAU / 5 rad/s)
-                    let rot = Rot2::radians(
-                        (t_now * (std::f32::consts::TAU / 5.0)) % std::f32::consts::TAU,
-                    );
+                    // 5 seconds a turn, counted only with the power on (0x1014e157).
+                    let rot = Rot2::radians(snap.scope_clock * (std::f32::consts::TAU / 5.0));
                     set_ui_rotation(&mut tf, rot);
                 }
             }
@@ -5352,23 +5357,23 @@ fn update_driving_hud_images_and_radar(
                 if let Some(h) = &art.target_arrow {
                     set_image_handle(&mut img_node, h);
                 }
-                if let Some([dx, dy]) = state.target_offscreen_dir {
-                    // Retail DLL 0x10153dc1..0x10154224:
-                    // Clamp strictly to the left (`x = 0..20`) or right (`x = W-27..W-7`) viewport
-                    // border, untinted (`0xffffffff`), with `t_arrow.tga` (pointing up in texture
-                    // space) rotated straight left (-90 deg) or straight right (+90 deg).
+                if let Some([x, y]) = state.target_offscreen_dir {
+                    // 0x10153dbb: 20 px wide at the clamped place, pointing left at the left edge
+                    // and right everywhere else; `t_arrow.tga` itself points up.
                     set_display(&mut node, Display::Flex);
                     set_image_color(&mut img_node, Color::WHITE);
-                    let on_left = dx < 0.0;
-                    if on_left {
-                        set_left(&mut node, Val::Px(0.0));
-                        set_right(&mut node, Val::Auto);
-                    } else {
-                        set_left(&mut node, Val::Auto);
-                        set_right(&mut node, Val::Px(7.0));
-                    }
-                    let edge_y = (50.0 + dy * 42.0).clamp(8.0, 86.0);
-                    set_top(&mut node, quantise_pct(edge_y));
+                    let on_left = x <= -1.0;
+                    set_right(&mut node, Val::Auto);
+                    set_left(&mut node, quantise_pct(50.0 + x * 50.0));
+                    set_top(&mut node, quantise_pct(50.0 + y * 50.0));
+                    set_margin(
+                        &mut node,
+                        UiRect {
+                            left: Val::Px(if on_left { 0.0 } else { -27.0 }),
+                            top: Val::Px(-10.0),
+                            ..default()
+                        },
+                    );
                     if let Some(mut tf) = maybe_tf {
                         set_ui_rotation(
                             &mut tf,
@@ -5578,57 +5583,41 @@ fn update_driving_hud_images_and_radar(
         }
     }
 
-    // H1 / NH9: percentage-relative radar blips inside viewport-scaled circular radar panel.
-    // Hide blips on foot or engine off; blink trout & hot-potato carriers at retail 4 Hz.
-    // The green disc of `zr8dt001.tga` ends at 40.6 %, so a dot at the rim stays on it.
-    const MAX_RADAR_RADIUS_PCT: f32 = 37.0;
-    let radar_active = snap.control_mode != ControlMode::OnFoot && snap.engine_running;
-    let blink_4hz_on = ((t_now * 8.0) as u32).is_multiple_of(2);
-
+    // 0x1014e1d0: contacts on the scope, its rim at 0.89 * 0.95 / 2 of the panel.
+    const SCOPE_RIM_PCT: f32 = 42.275;
+    let fade = radar_fade(snap);
+    let blink = ((t_now * 4.0) as u32).is_multiple_of(2);
     for (blip_node, mut node, mut bg, mut border) in &mut blip_q {
-        if radar_active && let Some(blip) = snap.radar_blips.get(blip_node.0) {
-            let is_blinking_obj = matches!(
-                blip.kind,
-                RadarBlipKind::TroutBlue
-                    | RadarBlipKind::TroutRed
-                    | RadarBlipKind::TroutGold
-                    | RadarBlipKind::TroutGrey
-                    | RadarBlipKind::HotPotato
-            );
-            let mut px = blip.rel_x * MAX_RADAR_RADIUS_PCT;
-            let mut py = -blip.rel_z * MAX_RADAR_RADIUS_PCT;
-            let dist = (px * px + py * py).sqrt();
-            if dist > MAX_RADAR_RADIUS_PCT {
-                px = px / dist * MAX_RADAR_RADIUS_PCT;
-                py = py / dist * MAX_RADAR_RADIUS_PCT;
-            }
-            set_display(
-                &mut node,
-                if is_blinking_obj && !blink_4hz_on {
-                    Display::None
-                } else {
-                    Display::Flex
-                },
-            );
-            let sz_px = if blip.targeted { 8.0 } else { 4.0 };
-            let half_pct = if blip.targeted { 2.8 } else { 1.6 };
-            set_width(&mut node, Val::Px(sz_px));
-            set_height(&mut node, Val::Px(sz_px));
-            let edge = UiRect::all(Val::Px(if blip.targeted { 1.5 } else { 0.0 }));
-            if node.border != edge {
-                node.border = edge;
-            }
-            set_left(&mut node, quantise_pct(50.0 + px - half_pct));
-            set_top(&mut node, quantise_pct(50.0 + py - half_pct));
-            bg.set_if_neq(blip_color(blip.kind));
-            border.set_if_neq(if blip.targeted {
-                BorderColor::all(Color::srgb(1.0, 0.96, 0.16))
-            } else {
-                BorderColor::all(Color::NONE)
-            });
-        } else {
+        let blip = (snap.radar_blips.get(blip_node.0))
+            .filter(|b| b.on_scope && snap.control_mode != ControlMode::OnFoot && fade > 0.02);
+        let Some(blip) = blip else {
             set_display(&mut node, Display::None);
+            continue;
+        };
+        set_display(&mut node, Display::Flex);
+        // 0x1014ea1b, 0x1014eaf4: a dot of 4 pixels, with a frame of 8 for the target or a flag.
+        let flag = (blip.flagged && blink).then(|| blip_color(blip.cargo.unwrap_or(blip.kind)).0);
+        let frame = flag
+            .or(blip.targeted.then_some(Color::srgb(1.0, 1.0, 0.0)))
+            .filter(|_| fade > 0.9);
+        let sz_px = if frame.is_some() { 8.0 } else { 4.0 };
+        set_width(&mut node, Val::Px(sz_px));
+        set_height(&mut node, Val::Px(sz_px));
+        let edge = UiRect::all(Val::Px(if frame.is_some() { 1.5 } else { 0.0 }));
+        if node.border != edge {
+            node.border = edge;
         }
+        let half_pct = if frame.is_some() { 2.8 } else { 1.6 };
+        set_left(
+            &mut node,
+            quantise_pct(50.0 + blip.rel_x * SCOPE_RIM_PCT - half_pct),
+        );
+        set_top(
+            &mut node,
+            quantise_pct(50.0 - blip.rel_z * SCOPE_RIM_PCT - half_pct),
+        );
+        bg.set_if_neq(BackgroundColor(blip_color(blip.kind).0.with_alpha(fade)));
+        border.set_if_neq(BorderColor::all(frame.unwrap_or(Color::NONE)));
     }
 
     for (blip_node, mut node, mut bg) in &mut map_blip_q {
@@ -5641,10 +5630,20 @@ fn update_driving_hud_images_and_radar(
             set_height(&mut node, map_percent(sz));
             set_left(&mut node, map_percent(cx - sz * 0.5));
             set_top(&mut node, map_percent(cy - sz * 0.5));
-            bg.set_if_neq(blip_color(blip.kind));
+            bg.set_if_neq(blip_color(blip.cargo.unwrap_or(blip.kind)));
         } else {
             set_display(&mut node, Display::None);
         }
+    }
+}
+
+/// 0x1014e3c8: how bright the contacts are after the power came on or went.
+pub fn radar_fade(snap: &HudSnapshot) -> f32 {
+    let dying = (-10.0 * snap.engine_state_age_sec).exp();
+    if snap.engine_running {
+        1.0 - dying
+    } else {
+        dying
     }
 }
 
@@ -5923,6 +5922,7 @@ mod tests {
             gear: 3,
             engine_running: true,
             engine_state_age_sec: 10.0,
+            scope_clock: 0.0,
             ignition_delay: 0.0,
             skidding: false,
             armor_frac: 1.0,
@@ -6156,6 +6156,7 @@ mod tests {
             gear: 3,
             engine_running: true,
             engine_state_age_sec: 10.0,
+            scope_clock: 0.0,
             ignition_delay: 0.0,
             skidding: false,
             armor_frac: 1.0,
@@ -6317,6 +6318,7 @@ mod tests {
                 gear: 3,
                 engine_running: true,
                 engine_state_age_sec: 10.0,
+                scope_clock: 0.0,
                 ignition_delay: 0.0,
                 skidding: false,
                 armor_frac: 1.0,
@@ -6720,7 +6722,7 @@ mod tests {
             show_wireframe_map: false,
             mp_status: String::new(),
             target_screen_norm: None,
-            target_offscreen_dir: Some([-0.82, 0.57]),
+            target_offscreen_dir: Some([-1.0, 0.57]),
             target_internal_frac: 1.0,
             target_armor_frac: 1.0,
             mission_beacon_dist_m: None,
@@ -6755,7 +6757,10 @@ mod tests {
             if *role == HudImageRole::TargetEdgeArrow {
                 saw_left = true;
                 assert_eq!(node.display, Display::Flex);
-                assert_eq!(node.left, Val::Px(0.0));
+                assert_eq!(
+                    (node.left, node.margin.left),
+                    (Val::Percent(0.0), Val::Px(0.0))
+                );
                 assert_eq!(node.right, Val::Auto);
                 assert_eq!(img.color, Color::WHITE);
                 let rot = tf.expect("UiTransform").rotation.as_radians();
@@ -6771,7 +6776,7 @@ mod tests {
         // Now flip to right offscreen target + completed mission objective.
         {
             let mut st = app.world_mut().resource_mut::<HudState>();
-            st.target_offscreen_dir = Some([0.75, -0.66]);
+            st.target_offscreen_dir = Some([0.75, -1.0]);
             st.snapshot.mission_objective = Some("MISSION COMPLETE!".to_string());
         }
         app.update();
@@ -6780,8 +6785,11 @@ mod tests {
         for (role, node, img, tf) in q.iter(app.world()) {
             if *role == HudImageRole::TargetEdgeArrow {
                 saw_right = true;
-                assert_eq!(node.left, Val::Auto);
-                assert_eq!(node.right, Val::Px(7.0));
+                assert_eq!(node.left, Val::Percent(87.5));
+                assert_eq!(
+                    (node.top, node.margin.left),
+                    (Val::Percent(0.0), Val::Px(-27.0))
+                );
                 let rot = tf.expect("UiTransform").rotation.as_radians();
                 assert!((rot - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
             } else if *role == HudImageRole::ObjectiveCheck {
@@ -7600,8 +7608,11 @@ mod tests {
             vehicle_id: 2,
             rel_x: 0.35,
             rel_z: -0.25,
+            on_scope: true,
             map_uv: Some([0.4, 0.6]),
             kind: RadarBlipKind::Enemy,
+            cargo: None,
+            flagged: false,
             team: 2,
             occupied: true,
             targeted: true,

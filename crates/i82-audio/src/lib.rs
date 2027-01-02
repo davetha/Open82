@@ -36,6 +36,8 @@ pub struct I82AudioBank {
     pub active_sticky_wav: Option<String>,
     pub active_weapon_loop_wav: Option<String>,
     pub active_music_track: Option<String>,
+    /// The track played before this one, paused: closing the menu goes on where it was.
+    pub parked_music: Option<(String, Entity)>,
     pub skid_spawned: bool,
     pub pending_skid_wav: Option<String>,
     pub pending_skid_timer: f32,
@@ -81,6 +83,7 @@ impl I82AudioBank {
             active_sticky_wav: None,
             active_weapon_loop_wav: None,
             active_music_track: None,
+            parked_music: None,
             skid_spawned: false,
             pending_skid_wav: None,
             pending_skid_timer: 0.0,
@@ -639,7 +642,7 @@ pub fn shield_deflect_wav() -> &'static str {
     "shield.wav"
 }
 
-pub fn radar_warning_wav() -> &'static str {
+pub fn radar_contact_wav() -> &'static str {
     "ckradar0.wav"
 }
 
@@ -1494,9 +1497,23 @@ pub fn ensure_level_music<F: bevy::ecs::query::QueryFilter>(
             return;
         }
 
+        let parked = bank.parked_music.take();
+        let playing = bank.active_music_track.take();
         for (entity, sink) in music_sinks.iter_mut() {
-            if let Some(mut sink) = sink {
+            if let (Some(mut sink), Some(name), None) = (sink, &playing, &bank.parked_music) {
                 sink.set_volume(Volume::Linear(0.0));
+                sink.pause();
+                commands.entity(entity).remove::<MusicAudioMarker>();
+                bank.parked_music = Some((name.clone(), entity));
+            } else {
+                commands.entity(entity).despawn();
+            }
+        }
+        if let Some((name, entity)) = parked {
+            if name == track_name {
+                commands.entity(entity).insert(MusicAudioMarker);
+                bank.active_music_track = Some(track_name);
+                return;
             }
             commands.entity(entity).despawn();
         }
@@ -2657,7 +2674,7 @@ mod tests {
                 "wpnclick.wav",
             ),
             ("shield_deflect_wav", shield_deflect_wav(), "shield.wav"),
-            ("radar_warning_wav", radar_warning_wav(), "ckradar0.wav"),
+            ("radar_contact_wav", radar_contact_wav(), "ckradar0.wav"),
             ("rollover_scrape_wav", rollover_scrape_wav(), "carroll.wav"),
             ("bullet_ricochet_wav", bullet_ricochet_wav(), "ricochet.wav"),
             (

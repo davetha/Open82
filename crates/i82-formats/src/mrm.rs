@@ -312,7 +312,8 @@ impl MrmTerrain {
                 }
 
                 let detail_level = cur.read_i32()? as u8;
-                let num_verts = cur.read_u32()? as usize;
+                // Maps made with the Terraformer editor carry a wrong vertex count here; the grid is right.
+                let _num_verts = cur.read_u32()?;
                 let grid_dim_x = cur.read_u32()?;
                 let grid_dim_z = cur.read_u32()?;
                 if grid_dim_x < 2 || grid_dim_x != grid_dim_z {
@@ -325,14 +326,6 @@ impl MrmTerrain {
                 }
                 let grid_dim = grid_dim_x as u8;
                 let expected_verts = (grid_dim as usize) * (grid_dim as usize);
-                if num_verts != expected_verts {
-                    return Err(FormatError::Parse {
-                        format: "mrm",
-                        message: format!(
-                            "tile ({tx}, {tz}) vertex count mismatch: header={num_verts}, expected={expected_verts}"
-                        ),
-                    });
-                }
 
                 let _flags_raw = cur.read_u32()?;
                 let step = cur.read_u32()?;

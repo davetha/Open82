@@ -1834,7 +1834,7 @@ fn render_pause_strip(
     spawn_small_btn(
         commands,
         btns,
-        "Exit Mission",
+        exit_label(shell),
         ShellAction::ExitToMainMenu,
         C_RED,
         chrome,
@@ -1917,7 +1917,7 @@ fn render_header(commands: &mut Commands, parent: Entity, shell: &ShellState) {
         ShellScreen::Repaint => "VEHICLE PAINT SHOP",
         ShellScreen::LostFeatures => "LOST FEATURES VAULT",
         ShellScreen::Open82Extras => "OPEN82 EXTRAS  -  GARAGE / MODS / LOST VAULT",
-        ShellScreen::Options => "OPTIONS  -  GRAPHICS / AUDIO / KEYS",
+        ShellScreen::Options => "OPTIONS",
         ShellScreen::Credits => "INTERSTATE '82  -  CREDITS",
         ShellScreen::MatchResult => "DEBRIEFING  -  MISSION & MATCH RESULTS",
         ShellScreen::Standings => "STANDINGS",
@@ -5741,6 +5741,20 @@ fn render_lost_features_screen(
 /// The Options tab that lists the music tracks.
 pub const SOUNDTRACK_TAB: u8 = 4;
 
+/// Titles from the soundtrack album, for tracks 2 to 11; the disc names none of them.
+const TRACK_TITLES: [&str; 10] = [
+    "Faster And Faster (Devo)",
+    "Beach Blast",
+    "Cars On Fire",
+    "Mystery",
+    "Kaboom",
+    "Love Theme",
+    "New Wave Goodbye",
+    "Shake It",
+    "Ska Pretender",
+    "Party Time",
+];
+
 #[allow(clippy::too_many_arguments)]
 fn render_options_screen(
     commands: &mut Commands,
@@ -5919,19 +5933,23 @@ fn render_options_screen(
             }
         }
         SOUNDTRACK_TAB => {
-            let muted = audio_bank.is_some_and(|b| b.muted || b.music_volume < 0.005);
+            let hint = audio_bank.and_then(|b| {
+                if b.muted {
+                    Some("The sound is off. Switch Master Audio on under Audio & HUD.")
+                } else {
+                    (b.music_volume < 0.005).then_some("The music is at 0%. Turn it up below.")
+                }
+            });
             commands.spawn((
                 ChildOf(body),
-                Text::new(if muted {
-                    "The music is muted or at 0%. Turn it up under Audio & HUD."
-                } else {
-                    "Plays while you are in the menus. In the game you hear the level's own music."
-                }),
+                Text::new(hint.unwrap_or(
+                    "Plays while you are in the menus. In the game you hear the level's own music.",
+                )),
                 TextFont {
                     font_size: FontSize::Px(11.5),
                     ..default()
                 },
-                TextColor(if muted { C_AMBER } else { C_DIM }),
+                TextColor(if hint.is_some() { C_AMBER } else { C_DIM }),
             ));
             let mus_pct = (audio_bank.map_or(0.30, |b| b.music_volume) * 100.0).round() as u32;
             spawn_cycle_row(
@@ -5961,7 +5979,7 @@ fn render_options_screen(
                 spawn_push_btn(
                     commands,
                     grid,
-                    &format!("Track {track:02}"),
+                    &format!("{track:02} {}", TRACK_TITLES[track as usize - 2]),
                     if playing { "STOP" } else { "PLAY" },
                     ShellAction::SoundtrackPlay(track),
                     chrome,
@@ -6547,7 +6565,7 @@ fn render_mobile_shell(
     } else if shell.has_launched_game {
         for (label, action, color) in [
             ("RESTART", ShellAction::RestartCurrent, C_AMBER),
-            ("EXIT MISSION", ShellAction::ExitToMainMenu, C_RED),
+            (exit_label(shell), ShellAction::ExitToMainMenu, C_RED),
         ]
         .into_iter()
         .skip(usize::from(shell.online_game_over()))
@@ -7491,7 +7509,14 @@ fn render_mobile_garage(
     }
 }
 
-/// The pages of the original credits, which its file ends with `<E>`. Long ones are cut again.
+fn exit_label(shell: &ShellState) -> &'static str {
+    if shell.last_launch.as_ref().is_some_and(|l| l.is_mission) {
+        "Exit Mission"
+    } else {
+        "Exit Match"
+    }
+}
+
 /// The pages of credit.txt. A phone held sideways has room for half of one.
 pub fn credits_pages<'a>(shell: &ShellState, lines: &'a [String]) -> Vec<&'a [String]> {
     let flat = shell.last_viewport_layout == Some((true, false));

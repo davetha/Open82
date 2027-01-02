@@ -437,8 +437,8 @@ pub fn composite_cockpit_windshield(
 pub fn composite_cockpit_radar_panel(
     dst: &mut [u8],
     base_64: &[u8],
-    sweep_angle: f32,
-    blips: &[(f32, f32, [u8; 3], bool)],
+    sweep_angle: Option<f32>,
+    blips: &[(f32, f32, [u8; 3], Option<[u8; 3]>)],
 ) {
     const W: usize = 64;
     const H: usize = 64;
@@ -459,7 +459,10 @@ pub fn composite_cockpit_radar_panel(
             let dx = (W as f32 * 0.5) - (x as f32 + 0.5); // flipped u=1 at screen-left
             let dy = (H as f32 * 0.5) - (y as f32 + 0.5);
             let dist = (dx * dx + dy * dy).sqrt();
-            if dist <= 29.0 && dist > 1.5 {
+            if let Some(sweep_angle) = sweep_angle
+                && dist <= 29.0
+                && dist > 1.5
+            {
                 let ang = dx.atan2(dy);
                 let mut diff = (sweep_angle - ang).rem_euclid(std::f32::consts::TAU);
                 if diff < 0.0 {
@@ -489,15 +492,15 @@ pub fn composite_cockpit_radar_panel(
     };
 
     // Heading-up contacts (rel_x right -> u decreases because u=1 is screen-left)
-    for &(rel_x, rel_z, rgb, targeted) in blips {
-        let px = (32.0 - rel_x * 26.0).round() as i32;
-        let py = (32.0 - rel_z * 26.0).round() as i32;
-        if targeted {
+    for &(rel_x, rel_z, rgb, frame) in blips {
+        let px = (32.0 - rel_x * 27.0).round() as i32;
+        let py = (32.0 - rel_z * 27.0).round() as i32;
+        if let Some(frame) = frame {
             for d in -2..=2 {
-                put_px(dst, px + d, py - 2, [255, 238, 45]);
-                put_px(dst, px + d, py + 2, [255, 238, 45]);
-                put_px(dst, px - 2, py + d, [255, 238, 45]);
-                put_px(dst, px + 2, py + d, [255, 238, 45]);
+                put_px(dst, px + d, py - 2, frame);
+                put_px(dst, px + d, py + 2, frame);
+                put_px(dst, px - 2, py + d, frame);
+                put_px(dst, px + 2, py + d, frame);
             }
         }
         for dy in -1..=1 {
@@ -3182,7 +3185,7 @@ pub fn spawn_sbx_model_opts(
                     .filter(|d| d.width == 64 && d.height == 64)
                     .map(|d| d.rgba8)
                     .unwrap_or_default();
-                composite_cockpit_radar_panel(&mut rgba, &base, 0.0, &[]);
+                composite_cockpit_radar_panel(&mut rgba, &base, Some(0.0), &[]);
                 let img = Image::new(
                     Extent3d {
                         width: 64,
@@ -6023,8 +6026,8 @@ mod tests {
         composite_cockpit_radar_panel(
             &mut rdr_dst,
             &base_rdr,
-            0.0,
-            &[(0.5, 0.0, [255, 40, 40], true)],
+            Some(0.0),
+            &[(0.5, 0.0, [255, 40, 40], Some([255, 255, 0]))],
         );
         let bi = (32 * 64 + 19) * 4;
         assert_eq!(

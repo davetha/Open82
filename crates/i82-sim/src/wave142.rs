@@ -614,7 +614,11 @@ fn wave287_objectives_nobody_was_given() {
     let all = crate::catalog::lost_texts(&disc);
     for (line, start, end) in [
         (4, "Title page: V-NET", "INC."),
-        (5, "Brawl maps: Cloverleaf, ", "Snowy Run"),
+        (
+            5,
+            "Names of Brawl maps that were never on the disc: Cloverleaf, ",
+            "Snowy Run",
+        ),
         (6, "Help in the garage: I hate rainbows!", "rainbows!"),
     ] {
         let text = &all[line];
@@ -1078,4 +1082,31 @@ fn wave323_paint_adds_one_mark_per_hit_and_fades() {
     car.threats.paint_blind_timer = 0.;
     car.paint_hit();
     assert_eq!(car.paint_marks.len(), 1);
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave324_the_scope_reaches_300_m_and_spreads_what_is_near() {
+    let Some(mut sim) = load_test_session_mode("m10", GameMode::KillFest, true) else {
+        return;
+    };
+    let (me, yaw) = (sim.vehicles[0].position, sim.player_yaw());
+    let ahead = Vec3::new(yaw.sin(), 0., yaw.cos());
+    sim.vehicles.truncate(2);
+    sim.vehicles[1].engine_running = true;
+    let id = sim.vehicles[1].id;
+    let mut look = |metres: f32, occupied: bool| {
+        let car = &mut sim.vehicles[1];
+        (car.position, car.occupied) = (me + ahead * metres, occupied);
+        let seen = sim.scope_contacts().unwrap().contains(&id);
+        let blips = sim.hud_snapshot().radar_blips;
+        let blip = blips.iter().find(|b| b.vehicle_id == id);
+        assert_eq!(seen, blip.is_some_and(|b| b.on_scope));
+        blip.filter(|b| b.on_scope).map(|b| (b.rel_x, b.rel_z))
+    };
+    let (x, z) = look(150., true).unwrap();
+    assert!(x.abs() < 1e-3 && (z - 0.875).abs() < 1e-3, "{x} {z}");
+    assert!(look(299., true).is_some());
+    assert!(look(301., true).is_none());
+    assert!(look(50., false).is_none());
 }

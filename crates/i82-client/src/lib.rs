@@ -185,8 +185,8 @@ use i82_audio::{
     SkidAudioMarker, StickyAudioMarker, TireLoopMix, WeaponLoopAudioMarker,
     component_damage_wav_opt, engine_wav_for_tier, ensure_level_music, hot_potato_alarm_wav,
     is_looping_weapon_wav, level_ambient_wav, mode_announcement_wav, ped_footstep_wav_opt,
-    play_one_shot, radar_warning_wav, resolve_tire_loop_mix, rollover_scrape_wav,
-    select_sticky_loop, sync_engine_and_skid_audio, sync_sticky_audio,
+    play_one_shot, resolve_tire_loop_mix, rollover_scrape_wav, select_sticky_loop,
+    sync_engine_and_skid_audio, sync_sticky_audio,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use i82_audio::{WorldLoopVoice, sync_native_world_loops};
@@ -635,6 +635,7 @@ pub struct ActiveSim {
     pub prev_in_water: bool,
     /// Lap and next checkpoint of the player.
     pub prev_race_gate: Option<(u32, usize)>,
+    pub prev_contacts: Option<std::collections::BTreeSet<u32>>,
     pub prev_in_regen_area: bool,
     pub prev_player_ignition: Option<(u32, bool, f32)>,
     pub prev_player_siren_active: bool,
@@ -642,6 +643,8 @@ pub struct ActiveSim {
     pub last_potato_beep_time: f32,
     pub underground_blend: f32,
     pub look_yaw_offset: f32,
+    /// Where the driver's head has turned to: F1 follows the keys with a delay.
+    pub cockpit_look: f32,
     handgun: PovHandgun,
     pub gamepad_input: Option<(f32, f32, f32, bool, bool, bool, bool)>,
     /// Right stick as `(x, y)`, y up.
@@ -1923,8 +1926,10 @@ impl VfxAssets {
             .or_else(|| load(&mut tex, images, "tfx_havik.tga"))
             .or_else(|| lasr_tex.clone());
         let havik_skin_tex = load(&mut tex, images, "havik_fx.tga");
-        let lightning_tex = load(&mut tex, images, "lightning.tga").or_else(|| havik_tex.clone());
-        let electric_tex = load(&mut tex, images, "electric.tga").or_else(|| lightning_tex.clone());
+        // The original asks for a `lightning.tga` that is not on the disc.
+        let electric_tex = load(&mut tex, images, "electric.tga").or_else(|| havik_tex.clone());
+        let lightning_tex =
+            load(&mut tex, images, "lightning.tga").or_else(|| electric_tex.clone());
         let wake_tex = load(&mut tex, images, "wfx_wake.tga")
             .or_else(|| load(&mut tex, images, "pfx_wtrail.tga"))
             .or_else(|| dust_tex.clone());
@@ -3640,6 +3645,7 @@ pub fn spawn_playable_arena(
             dead_for: 0.0,
             prev_in_water: false,
             prev_race_gate: None,
+            prev_contacts: None,
             prev_in_regen_area: false,
             prev_player_ignition: init_player_ignition,
             prev_player_siren_active: init_player_siren_active,
@@ -3647,6 +3653,7 @@ pub fn spawn_playable_arena(
             last_potato_beep_time: -10.0,
             underground_blend: 0.0,
             look_yaw_offset: 0.0,
+            cockpit_look: 0.0,
             cinematic_view: 0,
             target_view_swapped: false,
             from_above: 0.0,
@@ -4336,7 +4343,7 @@ fn chase_camera_pose_from_sim(sim_res: &ActiveSim, clear: &mut f32) -> (Vec3, Ve
                     pos + rot * v.spec.cockpit_eye,
                     pos + rot
                         * (v.spec.cockpit_eye
-                            + Quat::from_rotation_y(sim_res.look_yaw_offset) * look_dir),
+                            + Quat::from_rotation_y(sim_res.cockpit_look) * look_dir),
                 )
             }
             CameraMode::Target => {
@@ -4871,6 +4878,9 @@ pub fn step_simulation_system(
             || keys.pressed(kb.look_back)
             || (retail_numpad_driving && keys.pressed(KeyCode::ArrowDown)),
     );
+    // 0x10103910: every step takes its share of what is left, over 0.2 seconds.
+    let left = sim_res.look_yaw_offset - sim_res.cockpit_look;
+    sim_res.cockpit_look += left * (time.delta_secs() / 0.2).min(1.0);
     // A trip mission has no scores to show.
     if sim_res.session.mission_runtime.is_none()
         && (keys.just_pressed(KeyCode::F5)
@@ -6412,13 +6422,20 @@ pub fn step_simulation_system(
         }
         sim_res.prev_race_gate = gate;
         sim_res.prev_in_water = now_in_water;
-        let incoming_radar = sim_res.session.projectiles.iter().any(|pr| {
-            pr.target_vehicle_id == Some(pv_id)
-                && matches!(pr.class, WeaponClass::RadarMissile | WeaponClass::IrMissile)
-        });
-        if !pv_inactive && incoming_radar {
-            extra_one_shots.push((radar_warning_wav(), 0.62, 0.45));
+        // 0x1014e09c: the scope chirps once for whoever comes into its range.
+        let contacts = sim_res.session.scope_contacts();
+        if let (Some(now), Some(before)) = (&contacts, &sim_res.prev_contacts)
+            && sim_res.session.vehicles[pidx].engine_running
+            && !pv_inactive
+            && !now.is_subset(before)
+        {
+            extra_one_shots.push((
+                i82_audio::radar_contact_wav(),
+                i82_audio::RETAIL_DEFAULT_VOL,
+                0.0,
+            ));
         }
+        sim_res.prev_contacts = contacts;
     }
 
     // Retail DLL 0x100a060b / 0x100a0629..0x100a0694: Regen Area activates only in multiplayer
@@ -7241,7 +7258,7 @@ pub fn step_simulation_system(
         hud.cam_mode = hud_view(&sim_res);
         hud.fog_1999 = render_cfg.authentic_1999_fog;
         hud.muted = muted;
-        hud.look_yaw_offset = sim_res.look_yaw_offset;
+        hud.look_yaw_offset = head_turn(&sim_res);
         hud.scene = sim_res.scene.playing();
         hud.visible = !hud.scene;
         hud.show_scoreboard = sim_res.show_scoreboard;
@@ -7254,7 +7271,7 @@ pub fn step_simulation_system(
         commands.insert_resource(HudState {
             snapshot: snap,
             cam_mode: hud_view(&sim_res),
-            look_yaw_offset: sim_res.look_yaw_offset,
+            look_yaw_offset: head_turn(&sim_res),
             fog_1999: render_cfg.authentic_1999_fog,
             muted,
             scene: sim_res.scene.playing(),
@@ -8876,11 +8893,12 @@ pub fn sync_cockpit_lamps_system(
         }
 
         if !rdr_panel_q.is_empty() {
-            let blips: Vec<(f32, f32, [u8; 3], bool)> = snap
-                .radar_blips
-                .iter()
+            let fade = i82_ui::radar_fade(&snap);
+            let blink = ((t * 4.0) as u32).is_multiple_of(2);
+            let blips: Vec<(f32, f32, [u8; 3], Option<[u8; 3]>)> = (snap.radar_blips.iter())
+                .filter(|b| b.on_scope && fade > 0.02)
                 .map(|b| {
-                    let rgb = match b.kind {
+                    let rgb = |kind| match kind {
                         i82_sim::RadarBlipKind::Ally => [64, 155, 255],
                         i82_sim::RadarBlipKind::EmptyCar => [64, 232, 92],
                         i82_sim::RadarBlipKind::TroutBlue => [50, 140, 255],
@@ -8892,10 +8910,14 @@ pub fn sync_cockpit_lamps_system(
                         i82_sim::RadarBlipKind::MissionBeacon => [90, 255, 150],
                         i82_sim::RadarBlipKind::Enemy => [255, 52, 42],
                     };
-                    (b.rel_x, b.rel_z, rgb, b.targeted)
+                    let flag = (b.flagged && blink).then(|| rgb(b.cargo.unwrap_or(b.kind)));
+                    let frame =
+                        (flag.or(b.targeted.then_some([255, 255, 0]))).filter(|_| fade > 0.9);
+                    (b.rel_x, b.rel_z, rgb(b.kind), frame)
                 })
                 .collect();
-            let sweep_angle = (t * 2.1).rem_euclid(std::f32::consts::TAU);
+            let beam = snap.engine_running || snap.engine_state_age_sec < 0.5;
+            let sweep_angle = beam.then_some(snap.scope_clock * std::f32::consts::TAU / 5.0);
             for panel in &rdr_panel_q {
                 if let Some(mut img) = images.get_mut(&panel.image)
                     && let Some(data) = img.data.as_mut()
@@ -11745,12 +11767,17 @@ pub fn step_vfx_and_extras_system(
             hud.target_armor_frac = (tgt.armor / tgt.spec.max_armor.max(1.0)).clamp(0.0, 1.0);
             // Retail 0x10153b6e projects the body's bounding sphere.
             let world_pt = tgt.position + tgt.rotation * tgt.spec.bbox_center;
-            if let Some(ndc) = camera.world_to_ndc(cam_gtf, world_pt)
-                && ndc.z > 0.0
-                && ndc.x.abs() <= 0.96
-                && ndc.y.abs() <= 0.92
-            {
-                hud.target_screen_norm = Some([(ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5]);
+            // 0x10153ee0: a target behind the camera goes to one side of the screen.
+            let view = cam_gtf.affine().inverse().transform_point3(world_pt);
+            let lens = camera.clip_from_view();
+            let deep = view.z.abs().max(0.01);
+            let mut x = view.x * lens.x_axis.x / deep;
+            let y = view.y * lens.y_axis.y / deep;
+            if view.z > 0.0 {
+                x = if x < 0.0 { -1.0 } else { 1.0 };
+            }
+            if view.z < 0.0 && x.abs() <= 1.0 && y.abs() <= 1.0 {
+                hud.target_screen_norm = Some([(x + 1.0) * 0.5, (1.0 - y) * 0.5]);
                 hud.target_offscreen_dir = None;
                 // Retail NH5 (`0x10153c40..0x10153ed8`): projected box radius clamped 23..150 px,
                 // normalized by UiScale so high-DPI / 1080p viewports do not double-scale.
@@ -11760,10 +11787,8 @@ pub fn step_vfx_and_extras_system(
                     tov.label_y_offset_px = -(16.0 + 0.5333 * proj_r);
                 }
             } else {
-                let cam_local = cam_gtf.affine().inverse().transform_point3(world_pt);
-                let dir = Vec2::new(cam_local.x, -cam_local.y).normalize_or(Vec2::X);
                 hud.target_screen_norm = None;
-                hud.target_offscreen_dir = Some([dir.x, dir.y]);
+                hud.target_offscreen_dir = Some([x.clamp(-1.0, 1.0), (-y).clamp(-1.0, 1.0)]);
                 if let Some(tov) = target_overlay.as_deref_mut() {
                     tov.projected_radius_px = 0.0;
                 }
@@ -12186,14 +12211,15 @@ pub fn resolve_mission_music_state(
     presentation: Option<&i82_sim::mission::MissionPresentation>,
 ) -> (Option<u32>, bool) {
     let Some(pres) = presentation else {
-        return (world_music_track, false);
+        return (world_music_track, world_music_track == Some(0));
     };
     let track = pres
         .music_track
         .and_then(|t| u32::try_from(t).ok())
         .filter(|&t| (2..=11).contains(&t))
         .or(world_music_track);
-    (track, pres.music_paused)
+    // Track 0 is how the training levels ask for no music.
+    (track, pres.music_paused || track == Some(0))
 }
 
 pub fn camera_controller_system(
@@ -17842,6 +17868,15 @@ fn resolve_vehicle_steer_input(
 }
 
 /// 0x10153590: one tone while locking, another once locked.
+/// How far the view looks aside.
+fn head_turn(sim: &ActiveSim) -> f32 {
+    if sim.cam_mode == CameraMode::Interior && sim.session.player_control != ControlMode::OnFoot {
+        sim.cockpit_look
+    } else {
+        sim.look_yaw_offset
+    }
+}
+
 fn lock_tone(sim: &SimSession) -> Option<&'static str> {
     let car = &sim.vehicles[sim.player_vehicle_index()?];
     if !car.is_active() {
@@ -21491,6 +21526,7 @@ Vehicle_Data {
 
     #[test]
     fn wave124_mission_presentation_fov_and_music_resolution() {
+        assert_eq!(resolve_mission_music_state(Some(0), None), (Some(0), true));
         assert!((resolve_camera_fov_rad(None) - RETAIL_VERTICAL_FOV).abs() < 1e-5);
         assert!((resolve_camera_fov_rad(Some(45.0)) - 45.0_f32.to_radians()).abs() < 1e-5);
         assert!((resolve_camera_fov_rad(Some(15.0)) - 15.0_f32.to_radians()).abs() < 1e-5);

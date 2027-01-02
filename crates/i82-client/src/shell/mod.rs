@@ -85,14 +85,21 @@ impl Plugin for DynaDyneShellPlugin {
     }
 }
 
-/// How long `credits.wav` plays.
-const CREDITS_TUNE: f32 = 164.5;
+/// The tune of the credits and its length. 0x1000ebc3: after the last mission of the trip they
+/// open with the newscast instead (`engagesound` of the credits box).
+fn credits_tune(ending: bool) -> (&'static str, f32) {
+    if ending {
+        ("end.wav", 223.3)
+    } else {
+        ("credits.wav", 164.5)
+    }
+}
 
 /// The page of the credits after `secs`, and how bright it is. 0x10005d10: every page fades in
 /// and out in even steps. Its clock counted redraws, so the tune sets the pace here.
-fn credits_at(secs: f32, pages: usize) -> (usize, f32) {
+fn credits_at(secs: f32, tune: f32, pages: usize) -> (usize, f32) {
     let last = pages.max(1) as f32 - 0.5;
-    let turn = (secs / CREDITS_TUNE * pages as f32).min(last);
+    let turn = (secs / tune * pages as f32).min(last);
     (turn as usize, 1.0 - (turn.fract() * 2.0 - 1.0).abs())
 }
 
@@ -109,6 +116,7 @@ fn turn_credits_system(
             *secs = 0.0;
             shell.credits_page = 0;
             shell.credits_by_hand = false;
+            shell.trip_ending = false;
         }
         return;
     }
@@ -117,7 +125,7 @@ fn turn_credits_system(
     if !shell.credits_by_hand {
         let pages = credits_pages(shell, &catalog.garage.credits_lines).len();
         let page;
-        (page, bright) = credits_at(*secs, pages);
+        (page, bright) = credits_at(*secs, credits_tune(shell.trip_ending).1, pages);
         if page != shell.credits_page {
             shell.credits_page = page;
             shell.dirty = true;
@@ -150,9 +158,10 @@ fn sync_credits_audio_system(
         .is_some_and(|s| s.open && s.screen == ShellScreen::Credits);
     if on_credits && !*was_on_credits {
         *was_on_credits = true;
+        let (tune, _) = credits_tune(shell.as_deref().is_some_and(|s| s.trip_ending));
         #[cfg(target_arch = "wasm32")]
         {
-            crate::wasm_push_audio_event("credits.wav", 0.65);
+            crate::wasm_push_audio_event(tune, 0.65);
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -161,7 +170,7 @@ fn sync_credits_audio_system(
             }
             if let (Some(bank), Some(assets)) =
                 (audio_bank.as_deref_mut(), audio_assets.as_deref_mut())
-                && let Some(handle) = bank.load_or_get("credits.wav", vfs.provider.as_ref(), assets)
+                && let Some(handle) = bank.load_or_get(tune, vfs.provider.as_ref(), assets)
             {
                 let vol = if bank.muted {
                     0.0
@@ -3445,6 +3454,9 @@ fn shell_button_system(
                         None,
                     );
                 } else {
+                    shell.trip_ending = i82_sim::catalog::TRIP_MISSIONS
+                        .last()
+                        .is_some_and(|m| m.0.eq_ignore_ascii_case(&shell.active_level));
                     shell.screen = ShellScreen::Credits;
                     shell.dirty = true;
                 }
@@ -5261,14 +5273,14 @@ mod tests {
 
     #[test]
     fn wave302_credits_fade_in_out_and_stay_on_the_last_page() {
-        assert_eq!(credits_at(0.0, 34), (0, 0.0));
-        let half = CREDITS_TUNE / 68.0;
-        let (page, bright) = credits_at(half, 34);
+        assert_eq!(credits_at(0.0, 164.5, 34), (0, 0.0));
+        let half = 164.5 / 68.0;
+        let (page, bright) = credits_at(half, 164.5, 34);
         assert!(page == 0 && bright > 0.99);
-        let (page, bright) = credits_at(half * 2.01, 34);
+        let (page, bright) = credits_at(half * 2.01, 164.5, 34);
         assert!(page == 1 && bright < 0.05);
-        assert_eq!(credits_at(9000.0, 34), (33, 1.0));
-        assert_eq!(credits_at(1.0, 0).0, 0);
+        assert_eq!(credits_at(9000.0, 164.5, 34), (33, 1.0));
+        assert_eq!(credits_at(1.0, 164.5, 0).0, 0);
     }
 
     #[test]
@@ -5345,6 +5357,14 @@ mod tests {
             count_after, 0,
             "credits.wav must stop immediately on leaving Credits"
         );
+
+        // After the last mission the newscast is asked for, which this disc lacks.
+        let mut shell = app.world_mut().resource_mut::<ShellState>();
+        shell.trip_ending = true;
+        shell.screen = ShellScreen::Credits;
+        app.update();
+        let mut playing = app.world_mut().query::<&CreditsAudioMarker>();
+        assert_eq!(playing.iter(app.world()).count(), 0);
     }
 
     #[test]

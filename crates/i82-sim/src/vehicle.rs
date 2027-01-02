@@ -1299,6 +1299,9 @@ pub struct VehicleState {
     /// The paint on the player's windscreen: column, row and how much of it has faded.
     #[serde(skip)]
     pub paint_marks: Vec<[u8; 3]>,
+    /// Seconds into the 5-second turn of the scope's beam.
+    #[serde(default)]
+    pub scope_clock: f32,
     /// Seconds the cutters are still heard.
     #[serde(skip)]
     pub cut_noise: f32,
@@ -1771,6 +1774,7 @@ impl VehicleState {
             chip_ages: Vec::new(),
             paint_marks: Vec::new(),
             cut_noise: 0.,
+            scope_clock: 0.,
             wreck_age: 0.,
             magma_fields: Vec::new(),
             prior_havik: Vec::new(),

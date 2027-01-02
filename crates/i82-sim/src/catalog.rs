@@ -991,7 +991,11 @@ fn unused_menu_texts(vfs: &dyn VfsProvider) -> Vec<String> {
     rant.dedup();
     [
         ("Title page", title, " / "),
-        ("Brawl maps", maps, ", "),
+        (
+            "Names of Brawl maps that were never on the disc",
+            maps,
+            ", ",
+        ),
         ("Help in the garage", rant, " "),
     ]
     .into_iter()

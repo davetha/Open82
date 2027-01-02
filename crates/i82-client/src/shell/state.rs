@@ -792,6 +792,8 @@ pub struct ShellState {
     pub lost_audio_page: usize,
     pub mp_room_page: usize,
     pub credits_page: usize,
+    /// The credits follow the last mission of the trip.
+    pub trip_ending: bool,
     /// The player turned a page of the credits, so they stop turning by themselves.
     pub credits_by_hand: bool,
     pub keybind_page: usize,
@@ -965,6 +967,7 @@ impl ShellState {
             lost_audio_page: 0,
             mp_room_page: 0,
             credits_page: 0,
+            trip_ending: false,
             credits_by_hand: false,
             keybind_page: 0,
             garage: GarageEditorState::default(),
