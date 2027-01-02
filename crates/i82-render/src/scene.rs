@@ -589,8 +589,11 @@ pub fn spawn_arena(
                     || stf_def.destructible
                     || stf_def.explodes
                     || stf_def.is_script_breakable(trimmed_name, model);
+                let base_team = (stf_def.class == ObjectClass::CtfBase)
+                    .then(|| ctf_base_team(&file_low, placement.team));
                 let allow_world_batch = !is_named_actor
                     && !is_breakable_prop
+                    && base_team.is_none()
                     && stf_def.class != ObjectClass::Gate
                     && stf_def.class != ObjectClass::Switch
                     && stf_def.class != ObjectClass::TrafficLight;
@@ -673,7 +676,8 @@ pub fn spawn_arena(
                 };
                 if let Ok(maybe_ent) = spawn_res {
                     if textures.neon_lights {
-                        let owner = maybe_ent.filter(|_| is_breakable_prop || is_named_actor);
+                        let owner = maybe_ent
+                            .filter(|_| is_breakable_prop || is_named_actor || base_team.is_some());
                         let neon = &mut textures.neon;
                         night_lights.add(geom, model, stf_def, tf, owner, neon, vfs);
                     }
@@ -700,6 +704,9 @@ pub fn spawn_arena(
                             commands.entity(ent).insert(crate::MissionActorVisual {
                                 name: trimmed_name.to_string(),
                             });
+                        }
+                        if let Some(team) = base_team {
+                            commands.entity(ent).insert(crate::TroutBaseVisual { team });
                         }
                         if is_breakable_prop {
                             commands.entity(ent).insert(BreakablePropVisual {

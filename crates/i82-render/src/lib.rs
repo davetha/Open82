@@ -474,6 +474,12 @@ pub struct BreakablePropVisual {
     pub initial_transform: Transform,
 }
 
+/// A team's base, which only stands in Capture the Trout.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct TroutBaseVisual {
+    pub team: u8,
+}
+
 #[derive(Component, Debug, Clone, Copy)]
 pub struct GatePropVisual {
     pub prop_id: u32,

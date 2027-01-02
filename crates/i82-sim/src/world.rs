@@ -2223,6 +2223,17 @@ impl SimWorld {
         free.then_some((spot, plant))
     }
 
+    /// The bases only stand in Capture the Trout. The original deletes them from the loaded
+    /// world in every other mode, and those of teams that do not play (0x100d6258).
+    pub fn set_trout_bases(&mut self, playing: bool) {
+        for mesh in &mut self.mesh_colliders {
+            if let Some((_, rest)) = mesh.name.split_once("ctfba") {
+                let spare = rest.starts_with(['3', '4']);
+                mesh.set_active(playing && !spare);
+            }
+        }
+    }
+
     /// Vertical limits for a flying hull. A roof may block descent even on
     /// buildings that aren't driveable. Never promote an overhead layer to
     /// ground just because the hover target is above it.

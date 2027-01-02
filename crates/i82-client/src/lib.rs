@@ -4060,6 +4060,15 @@ pub fn clamp_camera_against_world(
     }
 }
 
+/// How much of the sky above is shut out by a tunnel or a hall, 0 to 1.
+fn roof_over(world: &i82_sim::world::SimWorld, eye: Vec3) -> f32 {
+    let up = [(0., 0.), (3., 0.), (-3., 0.), (0., 3.), (0., -3.)].map(|(x, z)| {
+        let to = eye + Vec3::new(x * 2.0, 40.0, z * 2.0);
+        f32::from(world.camera_ray_fraction(eye, to).is_some())
+    });
+    up.iter().sum::<f32>() / up.len() as f32
+}
+
 /// How far outside the car's box the camera is; below zero it is inside.
 fn clear_of_car(
     spec: &i82_sim::vehicle::VehiclePhysicsSpec,
@@ -7767,6 +7776,22 @@ pub fn sync_laser_beams_system(
 /// and reaches forward from there.
 fn flight_pose(p: &i82_sim::weapons::Projectile) -> Transform {
     Transform::from_translation(p.position).looking_to(-p.velocity.normalize_or(Vec3::Z), Vec3::Y)
+}
+
+/// 0x100d6258: the world loader deletes the bases unless the trout are in play.
+fn show_trout_bases_system(
+    sim: Option<Res<ActiveSim>>,
+    mut bases: Query<(&i82_render::TroutBaseVisual, &mut Visibility)>,
+) {
+    let Some(sim) = sim else { return };
+    let playing = sim.session.mode_runtime.mode == GameMode::CaptureTheTrout;
+    for (base, mut visibility) in &mut bases {
+        visibility.set_if_neq(if playing && base.team <= 2 {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -13337,6 +13362,9 @@ type MainOrMirror = Or<(With<FlyCamera>, With<RearViewMirrorCamera>)>;
 #[allow(clippy::type_complexity)]
 fn sync_enhanced_camera_fx_system(
     mut commands: Commands,
+    time: Res<Time>,
+    sim: Option<Res<ActiveSim>>,
+    mut roofed: Local<f32>,
     render_cfg: Res<I82RenderConfig>,
     sky_ibl: Option<Res<ArenaSkyEnvironmentMap>>,
     retail_refl: Option<Res<RetailReflectionEnvironmentMap>>,
@@ -13403,7 +13431,12 @@ fn sync_enhanced_camera_fx_system(
                 // No sky light gets down into the mines and hangars.
                 let buried = (underground.as_deref())
                     .map_or(0.0, |u| u.altitude_blend(cam_gtf.translation().y));
-                let intensity = ibl.env_map.intensity * (1.0 - 0.9 * buried);
+                let roof = sim.as_deref().map_or(0.0, |sim| {
+                    roof_over(&sim.session.world, cam_gtf.translation())
+                });
+                let fade = 1.0 - (-time.delta_secs() / 0.35).exp();
+                *roofed += (roof - *roofed) * if ibl_changed { 1.0 } else { fade };
+                let intensity = ibl.env_map.intensity * (1.0 - 0.9 * buried.max(0.8 * *roofed));
                 if ibl_changed
                     || existing_ibl
                         .is_none_or(|now| (now.intensity - intensity).abs() > 0.01 * intensity)
@@ -13632,6 +13665,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
                 sync_no2_flames_system.after(step_simulation_system),
                 puffs::shot_puffs_system.after(sync_sim_visuals_system),
                 wrecks::left_wrecks_system.after(sync_sim_visuals_system),
+                show_trout_bases_system.after(sync_sim_visuals_system),
                 ground_strips::sync_ground_strips_system.after(step_simulation_system),
                 storm_bolt::expire_storm_bolts,
                 screen_drops::screen_drops_system.after(step_simulation_system),
@@ -17350,6 +17384,7 @@ mod wasm_entry {
                 sync_no2_flames_system.after(step_simulation_system),
                 puffs::shot_puffs_system.after(sync_sim_visuals_system),
                 wrecks::left_wrecks_system.after(sync_sim_visuals_system),
+                show_trout_bases_system.after(sync_sim_visuals_system),
                 ground_strips::sync_ground_strips_system.after(step_simulation_system),
                 storm_bolt::expire_storm_bolts,
                 screen_drops::screen_drops_system.after(step_simulation_system),

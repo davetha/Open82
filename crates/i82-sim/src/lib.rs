@@ -659,7 +659,10 @@ fn pick_team_spawn(
             {
                 return res;
             }
-        } else if let Some(res) = find_match(-1, true).or_else(|| find_match(-1, false)) {
+        } else if let Some(res) = find_match(0, true)
+            .or_else(|| find_match(-1, true))
+            .or_else(|| find_match(-1, false))
+        {
             return res;
         }
     }
@@ -1029,7 +1032,7 @@ impl SimSession {
         bots_enabled: bool,
         scripts: bool,
     ) -> Self {
-        let world = SimWorld::from_arena(level_name, msa, terrain, vfs);
+        let mut world = SimWorld::from_arena(level_name, msa, terrain, vfs);
         let catalog = WeaponCatalog::load_from_vfs(vfs);
         let simtext = vfs
             .read_bytes("simtext.txt")
@@ -1048,6 +1051,7 @@ impl SimSession {
                 requested_mode
             };
         let is_team_mode = effective_mode == GameMode::CaptureTheTrout;
+        world.set_trout_bases(is_team_mode);
 
         let player_team = if is_team_mode { 1 } else { 0 };
         let (player_pos, player_rot) = if is_team_mode {
@@ -1272,12 +1276,13 @@ impl SimSession {
                     .count()
                     .min(BOT_PRESETS.len())
             };
-            let extra_spawns: Vec<_> = world
+            let mut extra_spawns: Vec<_> = world
                 .spawn_points
                 .iter()
                 .filter(|s| s.position.distance(player_pos) > 25.0)
-                .take(starting)
                 .collect();
+            extra_spawns.sort_by_key(|s| s.team != 0);
+            extra_spawns.truncate(starting);
             for (idx, sp) in extra_spawns.into_iter().enumerate() {
                 let (mut spec, mut wpns, mut specs, mut contact) = load_session_vehicle(
                     roster::vehicle(retail_roster.get(idx), idx),
@@ -1543,6 +1548,8 @@ impl SimSession {
                 }
             }
         }
+        self.world
+            .set_trout_bases(effective == GameMode::CaptureTheTrout);
         self.mode_runtime = ModeRuntime::new(effective, &self.world, &self.vehicles);
         self.routes = Default::default();
         self.solo_cash.reset_score();
@@ -1826,12 +1833,13 @@ impl SimSession {
             let is_team_mode = self.mode_runtime.mode == GameMode::CaptureTheTrout;
             let p_pos = self.player_position();
             let base_vid = self.vehicles.iter().map(|v| v.id).max().unwrap_or(1) + 1;
-            let spawns: Vec<_> = self
+            let mut spawns: Vec<_> = self
                 .world
                 .spawn_points
                 .iter()
                 .filter(|s| s.position.distance(p_pos) > 18.0)
                 .collect();
+            spawns.sort_by_key(|s| s.team != 0);
             for i in 0..need {
                 let vid = base_vid + i as u32;
                 let idx = current_bots.len() + i;
@@ -2084,7 +2092,10 @@ impl SimSession {
             let occupied: Vec<_> = self.vehicles.iter().map(|v| (v.id, v.position)).collect();
             let (mut pos, rot) = {
                 // The first markers are for the people, see `place_for_match`.
-                pick_team_spawn(&self.world, team, team > 0, &occupied, id, slot + 8)
+                {
+                    let bases = self.mode_runtime.mode == GameMode::CaptureTheTrout;
+                    pick_team_spawn(&self.world, team, bases, &occupied, id, slot + 8)
+                }
             };
             if occupied.iter().any(|(_, p)| p.distance_squared(pos) < 16.0)
                 || self.world.spawn_points.is_empty()
@@ -3068,20 +3079,25 @@ impl SimSession {
         let Some(index) = self.player_vehicle_index() else {
             return;
         };
-        let mode = &self.mode_runtime;
-        let teams = mode.mode == GameMode::CaptureTheTrout || mode.team_count >= 2;
+        // The world loader (0x100d6436) drops the teams' markers in every other mode.
+        let bases = self.mode_runtime.mode == GameMode::CaptureTheTrout;
         let others: Vec<_> = self.vehicles.iter().map(|v| (v.id, v.position)).collect();
         let car = &self.vehicles[index];
+        let (team, turn) = if bases {
+            (car.team, in_team)
+        } else {
+            (0, place)
+        };
         let own: Vec<_> = self
             .world
             .spawn_points
             .iter()
-            .filter(|p| teams && car.team > 0 && p.team == car.team)
+            .filter(|p| p.team == team)
             .collect();
         let (mut pos, rot) = if own.is_empty() {
-            pick_team_spawn(&self.world, car.team, teams, &others, car.id, place)
+            pick_team_spawn(&self.world, car.team, bases, &others, car.id, place)
         } else {
-            let marker = own[in_team % own.len()];
+            let marker = own[turn % own.len()];
             (marker.position, marker.rotation)
         };
         pos.y = self.world.sample_ground(pos).height + 0.08;
@@ -3089,11 +3105,7 @@ impl SimSession {
     }
 
     pub fn respawn_player_vehicle(&mut self) {
-        let is_team_mode = self.mode_runtime.mode == GameMode::CaptureTheTrout
-            || (matches!(
-                self.mode_runtime.mode,
-                GameMode::KillFest | GameMode::Scored
-            ) && self.mode_runtime.team_count >= 2);
+        let is_team_mode = self.mode_runtime.mode == GameMode::CaptureTheTrout;
         let held = self.mission_runtime.is_some()
             && self.player_control == ControlMode::OnFoot
             && self

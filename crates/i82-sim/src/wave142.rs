@@ -751,3 +751,41 @@ fn land_mines_wait_for_a_car() {
         assert!(sim.hazards.is_empty());
     }
 }
+
+/// 0x100d6258: the world loader deletes the bases and the teams' markers in every other mode.
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn trout_bases_only_stand_in_capture_the_trout() {
+    let standing = |sim: &SimSession| {
+        let meshes = sim.world.mesh_colliders.iter();
+        meshes
+            .filter(|m| m.active && m.name.contains("ctfba"))
+            .count()
+    };
+    for level in ["m01", "m02", "m05", "m10", "m12"] {
+        let Some(mut sim) = load_test_session_mode(level, GameMode::KillFest, true) else {
+            return;
+        };
+        assert_eq!(standing(&sim), 0, "{level}");
+        // Cars the map itself places stand wherever it says.
+        for bot in sim.vehicles.iter().filter(|v| !v.is_player) {
+            let near = |p: &Vec3| p.with_y(0.0).distance(bot.position.with_y(0.0)) < 1.0;
+            let mut markers = sim.world.spawn_points.iter();
+            let marker = markers.find(|p| near(&p.position));
+            assert!(marker.is_none_or(|p| p.team == 0), "{level}");
+        }
+        let neutral: Vec<_> = (sim.world.spawn_points.iter())
+            .filter(|p| p.team == 0)
+            .map(|p| p.position)
+            .collect();
+        for place in 0..neutral.len() {
+            sim.place_for_match(place, 0);
+            let at = sim.vehicles[0].position.with_y(0.0);
+            assert!(at.distance(neutral[place].with_y(0.0)) < 1.0, "{level}");
+        }
+        sim.set_game_mode(GameMode::CaptureTheTrout);
+        assert!(standing(&sim) >= 2, "{level}");
+        sim.set_game_mode(GameMode::HotPotato);
+        assert_eq!(standing(&sim), 0, "{level}");
+    }
+}
