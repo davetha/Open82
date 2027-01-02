@@ -795,6 +795,7 @@ pub struct ShellState {
     pub soundtrack: Option<u32>,
     pub lost_features: bool,
     pub lost_audio_page: usize,
+    pub lost_art_page: usize,
     pub mp_room_page: usize,
     pub credits_page: usize,
     /// The credits follow the last mission of the trip.
@@ -970,6 +971,7 @@ impl ShellState {
             soundtrack: None,
             lost_features: false,
             lost_audio_page: 0,
+            lost_art_page: 0,
             mp_room_page: 0,
             credits_page: 0,
             trip_ending: false,

@@ -960,9 +960,16 @@ pub fn event_audio_cue_with_pos_opts_for(
             0.25,
             Some(*position),
         )),
-        SimEvent::DriverEjected { .. } => {
-            Some(("pintocar.wav".to_string(), RETAIL_DEFAULT_VOL, 0.35, None))
+        // 0x10069c1d, 0x1009a012. The player's own is played on the change of view.
+        SimEvent::CarDoor { position, boarding } => {
+            let wav = if *boarding {
+                "poutocar.wav"
+            } else {
+                "pintocar.wav"
+            };
+            Some((wav.to_string(), RETAIL_DEFAULT_VOL, 0.15, Some(*position)))
         }
+        SimEvent::DriverEjected { .. } => None,
         SimEvent::CountermeasureDeployed { position, .. } => {
             // Retail `gspchaf1/2.wdf` and `gspflar1/2.wdf` both specify `Firing_Sound: mortar.wav`
             // (DLL has no hardcoded override for the 5 specials; `wsmodrop.wav` belongs to cut `gdsmoke.wdf`).
@@ -2341,9 +2348,12 @@ mod tests {
             (0.8, 0.)
         );
         assert_eq!(
-            event_audio_cue(&SimEvent::DriverEjected { vehicle_id: 2 })
-                .unwrap()
-                .0,
+            event_audio_cue(&SimEvent::CarDoor {
+                position: Vec3::ZERO,
+                boarding: false
+            })
+            .unwrap()
+            .0,
             "pintocar.wav"
         );
     }

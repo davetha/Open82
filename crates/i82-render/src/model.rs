@@ -5267,7 +5267,8 @@ pub fn spawn_cut_motorcycle(
         // In ccelpasn.sbx, CCE_BIK1 parts carry pickup-bed tilt in their SBX local_transform,
         // while their raw mesh vertices are modeled upright facing +Z.
         let local_tf = if low.contains("handlebar") {
-            Transform::from_xyz(0.0, 0.24 + 0.7836, 0.6965)
+            // Modelled turned 30 degrees, like the whole bike in the bed. Its fork ends at the axle.
+            Transform::from_xyz(0.0, 0.90, 0.50).with_rotation(Quat::from_rotation_y(-0.52))
         } else if low.contains("front_fend") {
             // Modelled turned 73 degrees in the pickup's bed. Its curve fits round the wheel.
             let turn = Transform::from_rotation(Quat::from_rotation_y(-1.269))

@@ -104,8 +104,9 @@ impl PedAnimState {
             // 0.4 s at 1.25 (0x100994b1).
             Self::Stop => Some((12, 0.32)),
             Self::SwitchOver | Self::SwitchBack => Some((16, 1.7)),
-            Self::SlideUphill => Some((14, 0.766_667)),
-            Self::SlideDownhill => Some((13, 0.766_667)),
+            // 0x10096d85 by way of two tables: who faces uphill plays clip 13.
+            Self::SlideUphill => Some((13, 0.766_667)),
+            Self::SlideDownhill => Some((14, 0.766_667)),
         }
     }
 
@@ -200,6 +201,8 @@ pub struct PedestrianState {
     /// Keeps the steps going between two movements of the mouse.
     #[serde(skip)]
     pub(crate) turn_hold: f32,
+    /// Seconds left of the step back at the foot of a slope.
+    pub(crate) back_step: f32,
     pub handgun_cooldown: f32,
     /// The walker's own lamp (0x10094de8): 20 m, switched with the headlight key.
     #[serde(default)]
@@ -274,6 +277,7 @@ impl Default for PedestrianState {
             gait_time: 0.,
             ran: false,
             turn_hold: 0.,
+            back_step: 0.,
             handgun_cooldown: 0.0,
             light_on: false,
             roll_timer: 0.0,
@@ -314,6 +318,7 @@ const BACK_SPEED: f32 = 1.03;
 // 0x100994c6/0x100994fa → Taurus Handle clips 4/5. 0x10092562
 // uses the penultimate key and key zero, not the clip end pose.
 pub const ROLL_DURATION: f32 = 1.533_333;
+const EXIT_ROLL: f32 = ROLL_DURATION - 0.5;
 const ROLL_SPEEDS: [f32; 2] = [3.754_583 / 1.511_111, 4.576_651 / 1.511_111];
 // 0x10092434 indexes clip 23 on Taurus (0x1026eec8 + 0x28).
 // PEDO advances the clip clock as a stored float at 0x10097889.
@@ -691,7 +696,7 @@ impl PedestrianState {
             let reach = ped.position.y + STEP_HEIGHT;
             ped.position.y = world.sample_ground_below(ped.position, reach).height;
             ped.grounded = true;
-            ped.roll_timer = ROLL_DURATION * 0.5;
+            ped.roll_timer = EXIT_ROLL;
             return Some(ped);
         }
         Self::door_exit(
@@ -748,8 +753,8 @@ impl PedestrianState {
             position,
             yaw: forward.x.atan2(forward.z),
             grounded,
-            // 0x10099997/0x10099c12: the second half of the sideways roll, away from the car.
-            roll_timer: if grounded { ROLL_DURATION * 0.5 } else { 0. },
+            // 0x100999ca/0x10099c45: the sideways roll from half a second in, away from the car.
+            roll_timer: if grounded { EXIT_ROLL } else { 0. },
             // The walker's right is the car's -X.
             roll_dir: -side.signum(),
             ..Self::default()
@@ -1385,6 +1390,17 @@ impl PedestrianState {
         // With +Z forward and +Y up, screen right is -X at yaw zero.
         let right = fwd.cross(Vec3::Y);
         let slide = self.slope_slide(world, dt);
+        // 0x10096ea1: whoever slid down backwards takes one step back at the bottom.
+        if slide.is_none() && self.gait == PedAnimState::SlideUphill && self.grounded {
+            self.back_step = 0.8;
+        }
+        self.back_step = (self.back_step - dt).max(0.);
+        if input.roll_left || input.roll_right || slide.is_some() || !self.grounded {
+            self.back_step = 0.;
+        } else if self.back_step > 0. {
+            input.move_forward = -1.;
+            input.strafe = 0.;
+        }
         self.choose_gait(&input, slide, dt);
         if let Some(slide) = slide {
             self.velocity = slide.with_y(self.velocity.y);
@@ -2756,11 +2772,16 @@ mod tests {
             ped.step(Default::default(), &world, FIXED_DT);
             // The walker's left is the car's +X.
             assert_eq!(ped.wire_anim(), if side > 0. { 3 } else { 4 });
-            for _ in 0..70 {
+            // 1.033 s of the roll are left.
+            for _ in 0..72 {
+                ped.step(Default::default(), &world, FIXED_DT);
+            }
+            assert_ne!(ped.wire_anim(), 0);
+            for _ in 0..12 {
                 ped.step(Default::default(), &world, FIXED_DT);
             }
             let rolled = (ped.position.x - door.x) * side;
-            assert!((1.8..2.5).contains(&rolled), "{rolled}");
+            assert!((2.4..3.3).contains(&rolled), "{rolled}");
             assert_eq!(ped.wire_anim(), 0);
         }
 

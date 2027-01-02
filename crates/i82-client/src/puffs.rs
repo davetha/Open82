@@ -14,7 +14,7 @@ use i82_sim::world::WheelThrows;
 use std::collections::{HashMap, VecDeque};
 use std::f32::consts::{PI, TAU};
 
-use crate::{ActiveSim, CameraMode, FlyCamera, SimVehicleVisual, VfxAssets};
+use crate::{ActiveSim, FlyCamera, SimVehicleVisual, VfxAssets};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PuffKind {
@@ -161,7 +161,7 @@ impl Puff {
             PuffKind::Chip | PuffKind::Havik | PuffKind::Magma => 1.0 + 2.0 * r,
             PuffKind::Paint => 3.0 + 4.0 * r,
             PuffKind::Chaff | PuffKind::Flare => 5.0,
-            PuffKind::Steam => 1.5 + r,
+            PuffKind::Steam => 1.0 + r,
             PuffKind::Soot => 5.0 + 2.0 * r,
             PuffKind::Gas => 3.0 + r,
             PuffKind::Fire | PuffKind::Blaze => 1.5 + r,
@@ -549,6 +549,11 @@ pub fn soften_edge(image: &mut Image) {
 /// One burning puff. It turns into black smoke halfway through its life.
 pub fn fire(commands: &mut Commands, pos: Vec3, vel: Vec3) {
     queue(commands, PuffKind::Fire, pos, vel);
+}
+
+/// The white puff of a flare's trail, and of the smoke sprayer that was cut (0x101c1dc8).
+pub fn steam(commands: &mut Commands, pos: Vec3) {
+    queue(commands, PuffKind::Steam, pos, Vec3::ZERO);
 }
 
 pub fn soot(commands: &mut Commands, pos: Vec3, vel: Vec3) {
@@ -1280,7 +1285,7 @@ pub fn gas_haze_system(
 ) {
     let strength = sim.and_then(|sim| {
         let id = sim.session.vehicles[sim.session.player_vehicle_index()?].id;
-        let inside = matches!(sim.cam_mode, CameraMode::Interior | CameraMode::Hood);
+        let inside = sim.from_inside();
         // Every dart draws a veil of its own.
         let veils = puffs
             .gas

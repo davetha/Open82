@@ -625,6 +625,8 @@ pub struct ActiveSim {
     pub watching: Option<u32>,
     /// Lost Feature: how far back the chase view stands, 1 being the original's distance.
     pub chase_distance: f32,
+    /// How long the gun of the first-person view has been falling.
+    arm_dead_secs: f32,
     /// Lost Feature: the view nobody could switch on.
     pub free_eye: Option<free_eye::FreeEye>,
     /// Where the burnt body of the player's own car is, as long as the player is dead.
@@ -1763,6 +1765,15 @@ impl ActiveSim {
     fn seen_from_outside(&self) -> bool {
         self.session.player_control == ControlMode::OnFoot
             && self.session.pedestrian.anim_state == i82_sim::PedAnimState::Punch
+    }
+
+    /// The views that count as sitting in the car (0x100c4440): the one under the nose is among
+    /// them.
+    fn from_inside(&self) -> bool {
+        matches!(self.cam_mode, CameraMode::Interior | CameraMode::Hood)
+            || (self.cam_mode == CameraMode::Cinematic
+                && self.cinematic_view == 2
+                && self.session.player_control != ControlMode::OnFoot)
     }
 
     /// The car the chase view follows.
@@ -3775,6 +3786,7 @@ pub fn spawn_playable_arena(
             ped_look: 0.0,
             watching: None,
             chase_distance: 1.0,
+            arm_dead_secs: 0.0,
             free_eye: None,
             own_wreck: None,
             eye_keys: default(),
@@ -4372,9 +4384,11 @@ fn target_view(near: Vec3, far: Vec3, radius: f32) -> (Vec3, Vec3) {
 fn swapped_view_in_reach(sim: &SimSession) -> bool {
     let middle = |v: &VehicleState| v.position + v.rotation * v.spec.bbox_center;
     let other = (sim.target_lock.targeted_vehicle_id).and_then(|id| sim.target_body(id));
-    (sim.player_vehicle_index().map(|i| &sim.vehicles[i]))
-        .zip(other)
-        .is_some_and(|(own, other)| middle(own).distance_squared(middle(other)) <= 150. * 150.)
+    let own = match sim.player_vehicle_index() {
+        Some(i) => middle(&sim.vehicles[i]),
+        None => sim.pedestrian.position + PERSON_MIDDLE,
+    };
+    other.is_some_and(|other| own.distance_squared(middle(other)) <= 150. * 150.)
 }
 
 /// Match over, results not yet open: `0x100d87f3` circles the car.
@@ -4404,8 +4418,7 @@ fn hud_view(sim: &ActiveSim) -> CameraMode {
         {
             CameraMode::Cinematic
         }
-        CameraMode::Target if !on_foot && sim.target_view_swapped => CameraMode::Cinematic,
-        CameraMode::Cinematic if on_foot => CameraMode::Chase,
+        CameraMode::Target if sim.target_view_swapped => CameraMode::Cinematic,
         mode => mode,
     }
 }
@@ -4437,6 +4450,36 @@ fn cinematic_view(
     };
     let eye = pos + rot * at;
     (eye, eye + rot * dir * 10.)
+}
+
+/// Half the size of a person, for the cameras that go by it.
+const PERSON_RADIUS: f32 = 1.0;
+const PERSON_MIDDLE: Vec3 = Vec3::new(0., 0.9, 0.);
+
+/// The same key on foot (0x1009219e): past the left shoulder, from ahead looking back, low
+/// behind the heels, and from above.
+fn cinematic_view_on_foot(feet: Vec3, yaw: f32, view: u8) -> (Vec3, Vec3) {
+    let (at, turn, pitch) = match view {
+        0 => (Vec3::new(1.5, 1., -2.), 0., 0.),
+        1 => (Vec3::new(0., 2.5, 2.5), std::f32::consts::PI, 0.376_99),
+        2 => (Vec3::new(0., 0.34, -1.4), 0., 0.),
+        _ => {
+            let middle = feet + PERSON_MIDDLE;
+            return (middle + Vec3::new(0., 20. * PERSON_RADIUS, -0.2), middle);
+        }
+    };
+    let eye = feet + Quat::from_rotation_y(yaw) * at;
+    let look = Quat::from_rotation_y(yaw + turn) * Quat::from_rotation_x(pitch) * Vec3::Z;
+    (eye, eye + look * 10.)
+}
+
+/// 0x100c6e99: the view from above keeps 15 m over a roof, however high it is.
+fn above_roofs(world: &i82_sim::world::SimWorld, eye: Vec3, target: Vec3) -> Vec3 {
+    let high = target + Vec3::Y * 300.;
+    let roof = world
+        .camera_ray_fraction(high, target)
+        .map(|f| high.y - 300. * f);
+    eye.with_y(roof.map_or(eye.y, |y| eye.y.max(y + 15.)))
 }
 
 /// `clear` becomes the room between the car and a camera behind it, see `from_above_left`.
@@ -4492,11 +4535,7 @@ fn chase_camera_pose_from_sim(sim_res: &ActiveSim, clear: &mut f32) -> (Vec3, Ve
                 let up = ground.map_or(0., |y| (y + 0.4 - eye.y).max(0.));
                 return (eye + Vec3::Y * up, target + Vec3::Y * up);
             }
-            // 0x100c6e99: 15 m over a roof, however high it is.
-            let high = target + Vec3::Y * 300.;
-            let roof = (sim.world.camera_ray_fraction(high, target)).map(|f| high.y - 300. * f);
-            let up = roof.map_or(eye.y, |y| eye.y.max(y + 15.));
-            return (eye.with_y(up), target);
+            return (above_roofs(&sim.world, eye, target), target);
         }
         let (raw_pos, target) = match mode {
             CameraMode::Hood => (
@@ -4583,6 +4622,30 @@ fn chase_camera_pose_from_sim(sim_res: &ActiveSim, clear: &mut f32) -> (Vec3, Ve
                 false => sim_res.ped_arm * std::f32::consts::FRAC_PI_2,
             };
             (eye, eye + Quat::from_rotation_y(turn) * fwd * 14.0)
+        } else if mode == CameraMode::Cinematic {
+            let (eye, target) = cinematic_view_on_foot(ppos, pyaw, sim_res.cinematic_view);
+            if sim_res.cinematic_view < 3 {
+                let clear = clamp_camera_against_world(&sim.world, ppos + PERSON_MIDDLE, eye);
+                (clear, clear + (target - eye))
+            } else {
+                (above_roofs(&sim.world, eye, target), target)
+            }
+        } else if mode == CameraMode::Target
+            && let Some(other) = (sim.target_lock.targeted_vehicle_id)
+                .and_then(|id| sim.target_body(id))
+                .filter(|o| !o.destroyed)
+        {
+            let (at, turn) =
+                sim_res.interpolated_vehicle_pose(other.id, other.position, other.rotation);
+            let here = ppos + PERSON_MIDDLE;
+            let there = at + turn * other.spec.bbox_center;
+            let (near, (eye, look)) = if sim_res.target_view_swapped {
+                (there, target_view(there, here, other.spec.view_radius))
+            } else {
+                (here, target_view(here, there, PERSON_RADIUS))
+            };
+            let eye = clamp_camera_against_world(&sim.world, near, eye);
+            (eye, eye + look)
         } else {
             let fwd = Quat::from_rotation_y(sim_res.ped_look) * fwd;
             ped_chase_camera(&sim.world, ppos, fwd)
@@ -5190,7 +5253,7 @@ pub fn step_simulation_system(
     if keys.just_pressed(kb.headlights) || act("headlights") {
         sim_res.session.toggle_player_headlights();
         // 0x1006a45a: with the engine off only the switch is heard, and only from inside.
-        if matches!(sim_res.cam_mode, CameraMode::Interior | CameraMode::Hood) {
+        if sim_res.from_inside() {
             sim_res.session.click_dead_light_switch();
         }
     }
@@ -6448,32 +6511,8 @@ pub fn step_simulation_system(
                             }
                         }
                         WeaponClass::DropperSmoke => {
-                            // Cut Smoke_Sprayer (gdsmoke.rim / DLL 0x101c1dc8): billowing pfx_smk2.tga smokescreen
-                            let back = -(shooter_rot * Vec3::Z);
-                            for k in 0..14 {
-                                let a = (k as f32) * std::f32::consts::TAU / 14.0;
-                                commands.spawn((
-                                    ParticleVfx {
-                                        velocity: back * 0.8
-                                            + Vec3::new(
-                                                a.cos() * 1.1,
-                                                0.3 + (k % 3) as f32 * 0.15,
-                                                a.sin() * 1.1,
-                                            ),
-                                        age: 0.0,
-                                        max_age: 3.4,
-                                        start_scale: 3.0,
-                                        end_scale: 6.5,
-                                        gravity: 0.0,
-                                    },
-                                    Mesh3d(vfx_assets.billboard_mesh.clone()),
-                                    MeshMaterial3d(vfx_assets.smoke_mat.clone()),
-                                    Transform::from_translation(
-                                        *position + back * 1.2 + Vec3::Y * 0.7,
-                                    ),
-                                    ChildOf(sim_res.arena_root),
-                                ));
-                            }
+                            // The cut Smoke_Sprayer (gdsmoke.rim): one puff a shot.
+                            puffs::steam(&mut commands, *position);
                         }
                         WeaponClass::SpecialAcidX => {
                             // Lost Features cut Acid-X (gspacid1/2.rim): pfx_boil.tga neutralizing mist ring
@@ -11309,10 +11348,7 @@ pub fn sync_world_name_labels_system(
     let mut entries: Vec<(f32, WorldNameLabel)> = Vec::new();
     let thoughts = shell.is_some_and(|s| s.bot_thoughts);
     let local_veh_id = sim.player_vehicle_index().map(|i| sim.vehicles[i].id);
-    let hide_local = matches!(
-        sim_res.cam_mode,
-        CameraMode::Chase | CameraMode::Interior | CameraMode::Hood
-    );
+    let hide_local = sim_res.cam_mode == CameraMode::Chase || sim_res.from_inside();
     for v in &sim.vehicles {
         if hide_local && Some(v.id) == local_veh_id {
             continue;
@@ -12836,7 +12872,7 @@ fn glass_casts_no_shadow_system(
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn sync_sky_to_camera(
-    _time: Res<Time>,
+    time: Res<Time>,
     ug_cfg: Option<Res<UndergroundLightingConfig>>,
     haze: Option<Res<AerialHaze>>,
     roof: Option<Res<RoofFade>>,
@@ -12901,7 +12937,7 @@ pub fn sync_sky_to_camera(
         }
     }
 
-    if let Some(sim_res) = active_sim.as_deref() {
+    if let Some(sim_res) = active_sim.as_deref_mut() {
         let steer_angle = sim_res
             .session
             .player_vehicle_index()
@@ -12914,11 +12950,20 @@ pub fn sync_sky_to_camera(
             && !sim_res.seen_from_outside()
             && matches!(sim_res.cam_mode, CameraMode::Interior | CameraMode::Hood);
         let (feet, yaw) = sim_res.interpolated_pedestrian_pose();
+        // 0x1009686f: the gun drops out of a dead man's sight.
+        let dead = (show_fp && sim_res.session.pedestrian.health <= 0.0).then(|| {
+            let t = sim_res.arm_dead_secs + time.delta_secs();
+            sim_res.arm_dead_secs = t;
+            0.06 + 1.5 * t * t
+        });
+        if dead.is_none() {
+            sim_res.arm_dead_secs = 0.0;
+        }
         for (mut ftf, mut fvis) in &mut fp_q {
             if show_fp {
                 *fvis = Visibility::Inherited;
                 // The arm belongs to the body, whose head moves and looks aside.
-                ftf.translation = feet;
+                ftf.translation = feet - Vec3::Y * dead.unwrap_or(0.0);
                 ftf.rotation = Quat::from_rotation_y(yaw);
             } else {
                 *fvis = Visibility::Hidden;
@@ -22540,5 +22585,25 @@ Vehicle_Data {
         // Pressed again: from the other car back at the own one.
         let (eye, look) = target_view(far, near, 2.8);
         assert!(eye.z > 36.0 && look.z < -0.9, "{eye} {look}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn wave343_the_fixed_views_on_foot_show_the_walker() {
+    let feet = Vec3::new(100., 5., 200.);
+    for yaw in [0., 1.2] {
+        for view in [1, 3] {
+            let (eye, target) = cinematic_view_on_foot(feet, yaw, view);
+            let to_chest = (feet + Vec3::Y * 1.3 - eye).normalize();
+            assert!((target - eye).normalize().dot(to_chest) > 0.97, "{view}");
+        }
+        // The other two look the walker's way, from behind.
+        let ahead = Quat::from_rotation_y(yaw) * Vec3::Z;
+        for view in [0, 2] {
+            let (eye, target) = cinematic_view_on_foot(feet, yaw, view);
+            assert!((target - eye).normalize().dot(ahead) > 0.99);
+            assert!((eye - feet).dot(ahead) < -1.);
+        }
     }
 }

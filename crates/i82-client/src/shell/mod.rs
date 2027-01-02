@@ -3138,6 +3138,11 @@ fn shell_button_system(
                     (shell.lost_audio_page as i32 + d).rem_euclid(pages) as usize;
                 shell.dirty = true;
             }
+            ShellAction::LostArtPage(d) => {
+                let pages = ui::LOST_ART.len() as i32;
+                shell.lost_art_page = (shell.lost_art_page as i32 + d).rem_euclid(pages) as usize;
+                shell.dirty = true;
+            }
             ShellAction::SoundtrackOpen => {
                 shell.options_tab = ui::SOUNDTRACK_TAB;
                 shell.screen = ShellScreen::Options;

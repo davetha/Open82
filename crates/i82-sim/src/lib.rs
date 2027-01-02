@@ -647,6 +647,8 @@ pub struct SimSession {
     player_engine_last_state: Option<(bool, f32)>,
     damage_lamps: lamps::DamageLamps,
     seeker_lamps: lamps::ThreatLamps,
+    /// Whether anybody, and whether the player, sat in each car a step ago.
+    seated: std::collections::HashMap<u32, (bool, bool)>,
     alarm_tones: [bool; 2],
     pub sim_time: f32,
     special_time_residual: f64,
@@ -1505,6 +1507,7 @@ impl SimSession {
             player_engine_last_state: None,
             damage_lamps: Default::default(),
             seeker_lamps: Default::default(),
+            seated: Default::default(),
             alarm_tones: [false; 2],
             feed: vec![format!(
                 "Entered {} - \"{}\" [{}]",
@@ -3965,6 +3968,26 @@ impl SimSession {
         self.damage_lamps.lit
     }
 
+    /// Everybody else's car doors. A dead or wrecked driver does not get out.
+    fn hear_car_doors(&mut self) {
+        for v in &self.vehicles {
+            if v.destroyed || v.regen.is_some() || v.mission_hidden || v.driver_dead {
+                self.seated.remove(&v.id);
+                continue;
+            }
+            let now = (v.occupied, v.is_player);
+            let Some(before) = self.seated.insert(v.id, now) else {
+                continue;
+            };
+            if before.0 != now.0 && !before.1 && !now.1 {
+                self.events.push(SimEvent::CarDoor {
+                    position: v.position,
+                    boarding: now.0,
+                });
+            }
+        }
+    }
+
     /// Radar and heat, whether each lamp is in the bright half of its blinking.
     pub fn seeker_lamps(&self) -> [bool; 2] {
         self.seeker_lamps.lit
@@ -4639,6 +4662,14 @@ impl SimSession {
         else {
             return false;
         };
+        // Nobody drops out of a borrowed craft that hovers: its crew steps down to the ground.
+        if !forced && self.vehicles[idx].spec.locomotion == ChassisLocomotion::HoverAircraft {
+            let ground = self.world.sample_ground(ped.position).height;
+            if !ped.grounded && ped.position.y - ground < 6. {
+                ped.position.y = ground;
+                ped.grounded = true;
+            }
+        }
         // Stock 0x100999f5 / 0x10099c70 zero PEDO velocity on either side.
         // Use the boarding limit (0x1009ddaf) only as a cosmetic cutoff.
         if self.bail_out_dive && !forced && self.vehicles[idx].velocity.length_squared() > 25. {
@@ -6584,6 +6615,8 @@ impl SimSession {
         self.step_remote_pose_smoothing(dt);
         self.step_stand_ins(dt);
 
+        self.hear_car_doors();
+
         // Retail NH4: track player engine on/off transition timestamp for HUD power fade.
         if let Some(pidx) = self.player_vehicle_index() {
             let cur_eng = self.vehicles[pidx].engine_running;
@@ -6652,11 +6685,13 @@ impl SimSession {
         // belong to a cosmetic replay. Never feed them back into local splash.
         let mut visual_explosions = Vec::new();
         let mut foot_hits = Vec::new();
+        let mut burning = false;
         // PEDO +0x38 queries fire before the strip manager retires it.
         if self.player_control == ControlMode::OnFoot
             && let Some(h) = weapons::fire_contact(&self.hazards, self.pedestrian.position)
         {
             foot_hits.push((0, self.pedestrian.health, Some(h.owner_vehicle_id)));
+            burning = true;
             if self.pedestrian.health > 0. {
                 // 0x1009561d
                 self.events.push(SimEvent::MissionVo {
@@ -6920,12 +6955,17 @@ impl SimSession {
                     }
                 }
             }
+            // 0x100955cb: a fire on the ground kills without asking the script's protection.
+            let spared = if burning {
+                self.local_peer_id.is_none() && self.cheat_god_mode
+            } else {
+                self.user_invincible()
+            };
             let death = if fatal_landing.is_some() {
                 self.pedestrian.health = 0.;
                 fatal_landing
             } else {
-                self.pedestrian
-                    .take_hits(&mut foot_hits, self.user_invincible())
+                self.pedestrian.take_hits(&mut foot_hits, spared)
             };
             if let Some(owner) = death {
                 driverless = owner.is_some()

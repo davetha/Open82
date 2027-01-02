@@ -432,7 +432,7 @@ fn wave275_a_punch_lands_once_and_a_thrown_body_flies_on() {
     sim.cheat_freeze_ai = true;
     assert!(sim.force_exit_to_pedestrian());
     let quiet = PlayerCommand::default();
-    for _ in 0..80 {
+    for _ in 0..100 {
         sim.step(FIXED_DT, &quiet);
     }
     let ahead = Quat::from_rotation_y(sim.pedestrian.yaw) * Vec3::Z;
@@ -1146,6 +1146,11 @@ fn wave323_paint_adds_one_mark_per_hit_and_fades() {
     car.threats.paint_blind_timer = 0.;
     car.paint_hit();
     assert_eq!(car.paint_marks.len(), 1);
+    // A parked car under a steady shower gets its splashes all over the glass.
+    (0..400).for_each(|_| car.paint_hit());
+    let places: std::collections::HashSet<_> =
+        car.paint_marks.iter().map(|m| (m[0], m[1])).collect();
+    assert!(places.len() > 120, "{}", places.len());
 }
 
 #[test]

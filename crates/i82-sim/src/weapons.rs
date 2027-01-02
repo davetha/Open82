@@ -1656,6 +1656,11 @@ pub enum SimEvent {
     TargetKey {
         found: bool,
     },
+    /// Somebody else got into a car or out of it.
+    CarDoor {
+        position: Vec3,
+        boarding: bool,
+    },
     DriverEjected {
         vehicle_id: u32,
     },
@@ -2982,11 +2987,13 @@ pub(crate) fn step_with_decoys(
         }
         let first = events.len();
         if proj.class == WeaponClass::DropperPaint {
+            let before = proj.remaining_life;
             let inside = proj.drift_paint(dt);
+            // Each cloud splashes by itself (0x1018cbd0), ten times a second in ours.
+            let again = (before * 10.).floor() != (proj.remaining_life * 10.).floor();
             for i in 0..vehicles.len() {
-                // Ten splashes a second on a car that stays inside are plenty to see and to send.
                 if !vehicles[i].is_active()
-                    || vehicles[i].threats.paint_control_timer > 7.9
+                    || (!again && vehicles[i].threats.paint_control_timer > 7.9)
                     || vehicles[i].position.distance(proj.position) > inside
                 {
                     continue;

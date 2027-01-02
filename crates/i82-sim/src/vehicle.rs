@@ -1935,7 +1935,7 @@ impl VehicleState {
             let faded = self.paint_faded();
             if self.threats.paint_blind_timer <= 0. {
                 self.paint_marks.clear();
-            } else if self.paint_marks.len() >= 64 {
+            } else if self.paint_marks.len() >= 160 {
                 self.paint_marks.remove(0);
             }
             for mark in &mut self.paint_marks {
@@ -1944,7 +1944,9 @@ impl VehicleState {
             // The place is for the eye only, so it must not use up the game's random numbers.
             let mut seed = self.position.x.to_bits()
                 ^ self.position.z.to_bits().rotate_left(11)
-                ^ (self.paint_marks.len() as u32).wrapping_mul(0x9e37_79b9);
+                ^ (self.paint_marks.iter()).fold(0x9e37_79b9, |h: u32, m| {
+                    (h ^ u32::from(m[0]) ^ u32::from(m[1]) << 8).wrapping_mul(0x0100_0193)
+                });
             let mut draw = || (crate::ai::crt_draw(&mut seed) % 48) as u8;
             self.paint_marks.push([draw(), draw(), 0]);
             self.threats.paint_blind_timer = 10.;

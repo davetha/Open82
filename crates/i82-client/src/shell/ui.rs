@@ -304,6 +304,8 @@ pub enum ShellAction {
     LostLaunchOrphanVault,
     LostPlayAudioClip(String),
     LostAudioPage(i32),
+    /// Leafs through the menu pictures nobody uses.
+    LostArtPage(i32),
     /// Opens the soundtrack list.
     SoundtrackOpen,
     /// Plays this track in the menu, or stops it if it is playing.
@@ -1351,7 +1353,16 @@ pub fn rebuild_shell_ui_system(
                     );
                 }
                 ShellScreen::LostFeatures => {
-                    render_lost_features_screen(&mut commands, upper_bay, shell, &catalog, &chrome);
+                    render_lost_features_screen(
+                        &mut commands,
+                        upper_bay,
+                        shell,
+                        &catalog,
+                        &mut art,
+                        vfs.provider.as_ref(),
+                        &mut images,
+                        &chrome,
+                    );
                 }
                 ShellScreen::Open82Extras => {
                     render_open82_extras_screen(
@@ -5493,11 +5504,125 @@ const PAINT_HELP: [&str; 5] = [
     "4. Press IMPORT PAINT and choose your file. In multiplayer the other players see it too.",
 ];
 
+/// Menu pictures on the disc that no screen of the game shows.
+pub const LOST_ART: [(&str, &str); 18] = [
+    ("svcpcr01.rim", "A garage snapshot of a dark car"),
+    ("wonplten.rim", "Plate for WON.net, the online service"),
+    ("wonpltde.rim", "The same plate in German"),
+    ("wonpltfr.rim", "The same plate in French"),
+    ("smpgrsbg.rim", "Multiplayer: room list"),
+    ("smphngbg.rim", "Multiplayer: hosting a game"),
+    ("smpjngbg.rim", "Multiplayer: joining a game"),
+    ("smpsgsbg.rim", "Multiplayer: game list with three switches"),
+    ("smpchssbg.rim", "Multiplayer: cars with their drivers"),
+    ("smplstbg.rim", "Multiplayer: lobby"),
+    ("siaaibg3.rim", "Instant Action: opponent editor"),
+    ("siaaipwn.rim", "Instant Action: opponent list"),
+    ("siawbggs.rim", "Instant Action: opponent details"),
+    ("sokeysbg.rim", "Options: keys"),
+    ("sopgrwn1.rim", "Options: graphics, with a preview"),
+    ("sgvcrp02.rim", "Garage: paint shop"),
+    ("logo2.rim", "A glowing badge"),
+    ("logo3.rim", "And another"),
+];
+
+fn render_lost_art(
+    commands: &mut Commands,
+    parent: Entity,
+    shell: &ShellState,
+    art: &mut ShellArtCache,
+    vfs: &dyn i82_vfs::VfsProvider,
+    images: &mut Assets<Image>,
+    chrome: &ShellChromeSprites,
+) {
+    let page = shell.lost_art_page % LOST_ART.len();
+    let (file, caption) = LOST_ART[page];
+    let panel = commands
+        .spawn((
+            ChildOf(parent),
+            BackgroundColor(C_CRT_BG),
+            BorderColor::all(C_CRT_BORDER),
+            Node {
+                width: Val::Percent(100.0),
+                flex_shrink: 0.0,
+                padding: UiRect::all(Val::Px(8.0)),
+                border: UiRect::all(Val::Px(1.0)),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(5.0),
+                ..default()
+            },
+        ))
+        .id();
+    let mut line = |text: String, color: Color| {
+        commands.spawn((
+            ChildOf(panel),
+            Text::new(text),
+            TextFont {
+                font_size: FontSize::Px(11.0),
+                ..default()
+            },
+            TextColor(color),
+        ));
+    };
+    line(
+        format!("MENU ART NOBODY SAW ({}/{})", page + 1, LOST_ART.len()),
+        C_AMBER,
+    );
+    line(format!("{caption}  ({file})"), C_PHOSPHOR);
+    let pager = commands
+        .spawn((
+            ChildOf(panel),
+            Node {
+                flex_direction: FlexDirection::Row,
+                column_gap: Val::Px(6.0),
+                ..default()
+            },
+        ))
+        .id();
+    for (label, step) in [("< Prev", -1), ("Next >", 1)] {
+        spawn_small_btn(
+            commands,
+            pager,
+            label,
+            ShellAction::LostArtPage(step),
+            C_PHOSPHOR,
+            chrome,
+        );
+    }
+    // Always as high as the tallest picture, so the buttons stay under the pointer.
+    let frame = commands
+        .spawn((
+            ChildOf(panel),
+            Node {
+                height: Val::Px(260.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+        ))
+        .id();
+    if let Some(picture) = art.ensure(file, vfs, images) {
+        commands.spawn((
+            ChildOf(frame),
+            ImageNode::new(picture),
+            Node {
+                max_width: Val::Percent(100.0),
+                max_height: Val::Percent(100.0),
+                ..default()
+            },
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_lost_features_screen(
     commands: &mut Commands,
     parent: Entity,
     shell: &ShellState,
     catalog: &ShellCatalogRes,
+    art: &mut ShellArtCache,
+    vfs: &dyn i82_vfs::VfsProvider,
+    images: &mut Assets<Image>,
     chrome: &ShellChromeSprites,
 ) {
     spawn_push_btn(
@@ -5757,6 +5882,7 @@ fn render_lost_features_screen(
         C_PHOSPHOR,
         chrome,
     );
+    render_lost_art(commands, parent, shell, art, vfs, images, chrome);
 }
 
 /// The Options tab that lists the music tracks.
@@ -6786,7 +6912,7 @@ fn render_mobile_shell(
             );
         }
         ShellScreen::LostFeatures => {
-            render_lost_features_screen(commands, body, shell, catalog, chrome);
+            render_lost_features_screen(commands, body, shell, catalog, art, vfs, images, chrome);
         }
         ShellScreen::Open82Extras => {
             render_open82_extras_screen(
@@ -6800,7 +6926,8 @@ fn render_mobile_shell(
             render_credits_screen(commands, body, shell, catalog, chrome);
         }
         ShellScreen::MatchResult => {
-            render_match_result_screen(commands, body, shell, net, chrome, 2)
+            let columns = if vp.width < vp.height { 1 } else { 2 };
+            render_match_result_screen(commands, body, shell, net, chrome, columns)
         }
         ShellScreen::Standings => {
             let scale = ((vp.width - 24.0) / 426.0).min(1.0);
@@ -7834,7 +7961,7 @@ fn render_match_result_screen(
                     Node {
                         width: Val::Percent(100.0),
                         display: Display::Grid,
-                        grid_template_columns: RepeatedGridTrack::flex(columns, 1.0),
+                        grid_template_columns: RepeatedGridTrack::flex(columns.max(2), 1.0),
                         column_gap: Val::Px(10.0),
                         row_gap: Val::Px(6.0),
                         margin: UiRect::top(Val::Auto),
@@ -7953,11 +8080,17 @@ fn render_match_result_screen(
                 ));
             }
             let stats = rows.first().map_or(0, |r| r.stats.len());
-            let mut tracks: Vec<RepeatedGridTrack> = vec![
-                GridTrack::px(36.0),
-                GridTrack::flex(2.0),
-                GridTrack::flex(3.0),
-            ];
+            // An upright phone has no room for the cars, they go below the names.
+            let narrow = columns == 1;
+            let mut tracks: Vec<RepeatedGridTrack> = if narrow {
+                vec![GridTrack::px(12.0), GridTrack::flex(1.0)]
+            } else {
+                vec![
+                    GridTrack::px(36.0),
+                    GridTrack::flex(2.0),
+                    GridTrack::flex(3.0),
+                ]
+            };
             // Never narrower than its title: on a phone KILLS ran into DEATHS.
             tracks.extend(vec![GridTrack::auto(); stats]);
             let table = commands
@@ -7967,7 +8100,7 @@ fn render_match_result_screen(
                         width: Val::Percent(100.0),
                         display: Display::Grid,
                         grid_template_columns: tracks,
-                        column_gap: Val::Px(10.0),
+                        column_gap: Val::Px(if narrow { 5.0 } else { 10.0 }),
                         row_gap: Val::Px(5.0),
                         ..default()
                     },
@@ -7978,15 +8111,17 @@ fn render_match_result_screen(
                     ChildOf(table),
                     Text::new(text),
                     TextFont {
-                        font_size: FontSize::Px(12.0),
+                        font_size: FontSize::Px(if narrow { 10.5 } else { 12.0 }),
                         ..default()
                     },
                     TextColor(color),
                 ));
             };
             if let Some(first) = rows.first() {
-                for title in ["#", "PLAYER", "CAR"]
+                let car = (!narrow).then_some("CAR");
+                for title in ["#", "PLAYER"]
                     .into_iter()
+                    .chain(car)
                     .chain(first.stats.iter().map(|s| s.0))
                 {
                     cell(title.to_string(), C_MINT);
@@ -7997,8 +8132,12 @@ fn render_match_result_screen(
                 let rank = rows.iter().position(|r| r.ties_with(row)).unwrap_or(0);
                 let color = if rank == 0 { C_AMBER } else { C_PHOSPHOR };
                 cell((rank + 1).to_string(), color);
-                cell(row.player_name.clone(), color);
-                cell(row.vehicle_name.clone(), color);
+                if narrow {
+                    cell(format!("{}\n{}", row.player_name, row.vehicle_name), color);
+                } else {
+                    cell(row.player_name.clone(), color);
+                    cell(row.vehicle_name.clone(), color);
+                }
                 for (_, value) in &row.stats {
                     cell(value.clone(), color);
                 }
@@ -8023,7 +8162,7 @@ fn render_match_result_screen(
                     Node {
                         width: Val::Percent(100.0),
                         display: Display::Grid,
-                        grid_template_columns: RepeatedGridTrack::flex(columns, 1.0),
+                        grid_template_columns: RepeatedGridTrack::flex(columns.max(2), 1.0),
                         column_gap: Val::Px(10.0),
                         row_gap: Val::Px(6.0),
                         margin: UiRect::top(Val::Auto),
@@ -8046,7 +8185,7 @@ fn render_match_result_screen(
                     commands,
                     btns,
                     "Waiting Room",
-                    "TEAMS & SETUP",
+                    if narrow { "LOBBY" } else { "TEAMS & SETUP" },
                     ShellAction::Nav(ShellScreen::Multiplayer),
                     chrome,
                 );
@@ -9079,7 +9218,13 @@ fn spawn_text_field(
 /// A limit in what the mode counts. Scored multiplies it by 800, as the original does.
 fn score_limit_label(mode: GameMode, limit: u32) -> String {
     let (one, many) = match mode {
-        GameMode::Scored => return format!("${},000", limit * 800 / 1000),
+        GameMode::Scored => {
+            let dollars = limit * 800;
+            return match dollars / 1000 {
+                0 => format!("${dollars}"),
+                thousands => format!("${thousands},{:03}", dollars % 1000),
+            };
+        }
         GameMode::KillFest => ("kill", "kills"),
         GameMode::HotPotato => ("win", "wins"),
         GameMode::CaptureTheTrout => ("catch", "catches"),
@@ -9092,6 +9237,8 @@ fn score_limit_label(mode: GameMode, limit: u32) -> String {
 #[test]
 fn wave247_score_limits_say_what_they_count() {
     assert_eq!(score_limit_label(GameMode::Scored, 10), "$8,000");
+    assert_eq!(score_limit_label(GameMode::Scored, 1), "$800");
+    assert_eq!(score_limit_label(GameMode::Scored, 2), "$1,600");
     assert_eq!(score_limit_label(GameMode::KillFest, 1), "1 kill");
     assert_eq!(score_limit_label(GameMode::Race, 5), "5 laps");
 }
