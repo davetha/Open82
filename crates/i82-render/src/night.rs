@@ -324,7 +324,24 @@ fn split_face(p: [Vec3; 3], uv: [Vec2; 3], art: &NeonArt, tint: Vec3, out: &mut 
     });
 }
 
-/// Retail lamps carry an `H_Lights/h_lgtc` cone that the game never draws. Its apex, axis and
+/// Where a street lamp shines from, in the space of its model.
+pub(crate) fn lamp_heads(model: &SbxModel) -> impl Iterator<Item = Vec3> + '_ {
+    model.nodes.iter().enumerate().filter_map(|(i, node)| {
+        let mesh = node.mesh.as_ref()?;
+        if !node.name.eq_ignore_ascii_case("h_lgtc") {
+            return None;
+        }
+        let world = model.world_transform(i);
+        let cone: Vec<Vec3> = mesh
+            .vertices
+            .iter()
+            .map(|p| world.transform_point3(Vec3::from_array(*p)))
+            .collect();
+        lamp_from_cone(&cone, [1.0; 3]).map(|l| l.position)
+    })
+}
+
+/// Retail lamps carry an `H_Lights/h_lgtc` cone that we do not draw. Its apex, axis and
 /// opening are exactly the light the level's artists wanted.
 fn lamp_from_cone(vertices: &[Vec3], color: [f32; 3]) -> Option<Lamp> {
     let top = vertices.iter().map(|v| v.y).reduce(f32::max)?;

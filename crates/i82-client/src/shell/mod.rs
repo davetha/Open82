@@ -2389,6 +2389,10 @@ fn shell_button_system(
                     shell.dirty = true;
                 }
             }
+            ShellAction::GarageToggleCarInfo => {
+                shell.car_info = !shell.car_info;
+                shell.dirty = true;
+            }
             ShellAction::GarageTogglePartInfo => {
                 shell.part_info = !shell.part_info;
                 shell.dirty = true;

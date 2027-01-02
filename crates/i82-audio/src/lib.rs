@@ -56,6 +56,15 @@ pub struct I82AudioBank {
 }
 
 impl I82AudioBank {
+    /// The loops were turned down from outside (Pause, menu): the next update turns them up again.
+    pub fn loops_silenced(&mut self) {
+        self.last_engine_vol = -1.0;
+        self.last_skid_vol = -1.0;
+        self.last_road_vol = -1.0;
+        self.last_sticky_vol = -1.0;
+        self.active_weapon_loop_wav = None;
+    }
+
     pub fn new() -> Self {
         Self {
             sources: HashMap::new(),

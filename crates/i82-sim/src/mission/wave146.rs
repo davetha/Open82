@@ -94,7 +94,7 @@ fn wave146_depth() {
     sim.vehicles[1].team = 0;
     sim.target_lock.targeted_vehicle_id = Some(2);
     let red = sim.world_label_for_vehicle(2).unwrap();
-    assert_eq!(red.palette_index, 0);
+    assert_eq!(red.palette_index, 2, "a rival without a team is red");
     assert!(red.at_near_plane && !sim.target_lock.locked);
     assert!(sim.world_label_for_vehicle(1).unwrap().at_near_plane);
     assert!(!sim.world_label_for_vehicle(3).unwrap().at_near_plane);

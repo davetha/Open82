@@ -16,15 +16,13 @@ pub struct WorldLabel<'a> {
 }
 
 impl SimSession {
-    // ACTR +0xa0 (0x10080e56). In a free-for-all the local actor uses
-    // Blue and nonzero opposing teams share Red.
+    // ACTR +0xa0 (0x10080e56). In a free-for-all the local actor uses Blue and every
+    // other driver Red; ours have no team there, so 0 is not the neutral Green.
     fn label_palette(&self, team: i32, local: bool) -> i32 {
         if self.mode_runtime.team_count > 1 || self.mode_runtime.mode == GameMode::CaptureTheTrout {
             team
         } else if local {
             1
-        } else if team == 0 {
-            0
         } else {
             2
         }

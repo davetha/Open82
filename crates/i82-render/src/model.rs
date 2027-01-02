@@ -481,7 +481,7 @@ pub fn composite_cockpit_radar_panel(
     if dst.len() < W * H * 4 {
         return;
     }
-    // Dark green CRT scope base blended with zr8dt001.tga ring artwork
+    // The cockpit shows the whole picture, grey frame and screws too. Its alpha is for the HUD.
     for y in 0..H {
         for x in 0..W {
             let i = (y * W + x) * 4;
@@ -489,10 +489,7 @@ pub fn composite_cockpit_radar_panel(
             let mut g = 18.0_f32;
             let mut b = 8.0_f32;
             if i + 3 < base_64.len() {
-                let a = base_64[i + 3] as f32 / 255.0;
-                r = r * (1.0 - a) + base_64[i] as f32 * a;
-                g = g * (1.0 - a) + base_64[i + 1] as f32 * a;
-                b = b * (1.0 - a) + base_64[i + 2] as f32 * a;
+                [r, g, b] = [0, 1, 2].map(|c| base_64[i + c] as f32);
             }
             // Rotating radar sweep wedge (DLL 0x1014dc2a / 0x1014dd29)
             let dx = (W as f32 * 0.5) - (x as f32 + 0.5); // flipped u=1 at screen-left
@@ -526,13 +523,6 @@ pub fn composite_cockpit_radar_panel(
             buf[i + 3] = 255;
         }
     };
-
-    // Player center chevron
-    for dy in -1..=1 {
-        for dx in -1..=1 {
-            put_px(dst, 32 + dx, 32 + dy, [190, 255, 200]);
-        }
-    }
 
     // Heading-up contacts (rel_x right -> u decreases because u=1 is screen-left)
     for &(rel_x, rel_z, rgb, targeted) in blips {
@@ -1499,17 +1489,7 @@ impl LampArt {
             warn!("cannot read {texture}: {kind:?} lamps have no glow");
             return;
         };
-        let material = materials.add(StandardMaterial {
-            // Retail added the glow to finished screen colors, which shows more of its faint halo.
-            base_color: hdr_lamp(color, 2.6),
-            base_color_texture: Some(image),
-            alpha_mode: AlphaMode::Add,
-            unlit: true,
-            double_sided: true,
-            cull_mode: None,
-            fog_enabled: false,
-            ..default()
-        });
+        let material = materials.add(glow_material(image, color));
         commands.spawn((
             VehicleLamp {
                 kind,
@@ -1524,6 +1504,61 @@ impl LampArt {
             bevy::light::NotShadowCaster,
             ChildOf(parent),
         ));
+    }
+}
+
+/// Quads and material shared by every street lamp of a level.
+pub(crate) struct StreetLampArt {
+    quads: std::sync::Arc<[Handle<Mesh>]>,
+    material: Handle<StandardMaterial>,
+}
+
+impl StreetLampArt {
+    pub(crate) fn new(
+        vfs: &dyn VfsProvider,
+        textures: &mut TextureCache,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<StandardMaterial>,
+        images: &mut Assets<Image>,
+    ) -> Option<Self> {
+        let Some((image, _)) = textures.load("lfhhead.tga", TextureRole::Prop, vfs, images) else {
+            warn!("cannot read lfhhead.tga: street lamps have no glow");
+            return None;
+        };
+        Some(Self {
+            quads: LampArt::new(meshes).quads,
+            material: materials.add(glow_material(image, Color::WHITE)),
+        })
+    }
+
+    pub(crate) fn spawn(&self, commands: &mut Commands, parent: Entity, anchor: Vec3) {
+        commands.spawn((
+            crate::StreetLampGlow {
+                anchor,
+                quads: self.quads.clone(),
+                seen: false,
+            },
+            Mesh3d(self.quads[0].clone()),
+            MeshMaterial3d(self.material.clone()),
+            Transform::from_translation(anchor),
+            Visibility::Hidden,
+            bevy::light::NotShadowCaster,
+            ChildOf(parent),
+        ));
+    }
+}
+
+fn glow_material(image: Handle<Image>, color: Color) -> StandardMaterial {
+    StandardMaterial {
+        // Retail added the glow to finished screen colors, which shows more of its faint halo.
+        base_color: hdr_lamp(color, 2.6),
+        base_color_texture: Some(image),
+        alpha_mode: AlphaMode::Add,
+        unlit: true,
+        double_sided: true,
+        cull_mode: None,
+        fog_enabled: false,
+        ..default()
     }
 }
 
@@ -4561,45 +4596,6 @@ pub fn spawn_vehicle_with_cockpit_opt(
                 .entity(vpit_ent)
                 .insert((VehicleCockpitVpit, Visibility::Hidden));
             spawn_cockpit_readouts(commands, vpit_ent, vfs, textures, meshes, materials, images);
-            // cvpitdef.sbx supplies an empty mount under H_MOUNTS. The
-            // flattened cockpit path otherwise never spawns a steering wheel.
-            if let Some(i) = vpit_model.find_node("steeringwheel")
-                && vpit_model.nodes[i].mesh.is_none()
-            {
-                let mount = safe_transform_from_mat4(vpit_model.world_transform(i));
-                let wheel = commands
-                    .spawn((
-                        VehicleSteeringWheel {
-                            base_rotation: mount.rotation,
-                        },
-                        mount,
-                        Visibility::default(),
-                        ChildOf(vpit_ent),
-                    ))
-                    .id();
-                let rim = materials.add(StandardMaterial {
-                    base_color: Color::srgb(0.085, 0.075, 0.07),
-                    perceptual_roughness: 0.65,
-                    ..default()
-                });
-                commands.spawn((
-                    Mesh3d(meshes.add(Torus::new(0.155, 0.185))),
-                    MeshMaterial3d(rim.clone()),
-                    Transform::from_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
-                    ChildOf(wheel),
-                ));
-                let spoke = meshes.add(Cuboid::new(0.026, 0.17, 0.023));
-                for angle in [0.0, 2.0, -2.0] {
-                    let rotation = Quat::from_rotation_z(angle);
-                    commands.spawn((
-                        Mesh3d(spoke.clone()),
-                        MeshMaterial3d(rim.clone()),
-                        Transform::from_translation(rotation * Vec3::NEG_Y * 0.085)
-                            .with_rotation(rotation),
-                        ChildOf(wheel),
-                    ));
-                }
-            }
         }
     }
 

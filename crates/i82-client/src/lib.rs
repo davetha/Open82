@@ -214,14 +214,15 @@ use i82_render::{
     BunkerTurret, BunkerVisual, FirstPersonPedArm, GateAnimNode, GatePropVisual, HandgunSide,
     I82RenderConfig, LampKind, LoadedArenaSummary, MissionActorVisual, PlanarWaterMaterial,
     PlanarWaterPlugin, PlanarWaterUniform, RetailReflectionEnvironmentMap, SbxAnimatedNode,
-    SbxUvAnim, SkyFollowCamera, SwitchAnimNode, TrafficLightLens, TrafficLightVisual,
-    VehicleCockpitVpit, VehicleExteriorBody, VehicleHeadlightProjector, VehicleLamp, VehicleMortar,
-    VehiclePaintMesh, VehiclePaintSurface, VehiclePovHandgunRig, VehicleRobotFoot,
-    VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
-    WaterBlocks, WaterReflectionCamera, WaterReflectionTarget, build_opaque_paint_image_from_rgba,
-    compute_reflected_camera_transform, create_water_reflection_target, decode_raw_rgba_for_paint,
-    main_camera_render_layers, raycast_bdy_paint_uv, spawn_water_reflection_camera,
-    stamp_paint_damage_rgba, water_surface_render_layers,
+    SbxUvAnim, SkyFollowCamera, StreetLampGlow, SwitchAnimNode, TrafficLightLens,
+    TrafficLightVisual, VehicleCockpitVpit, VehicleExteriorBody, VehicleHeadlightProjector,
+    VehicleLamp, VehicleMortar, VehiclePaintMesh, VehiclePaintSurface, VehiclePovHandgunRig,
+    VehicleRobotFoot, VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel,
+    VehicleWeaponTurret, VehicleWheel, WaterBlocks, WaterReflectionCamera, WaterReflectionTarget,
+    build_opaque_paint_image_from_rgba, compute_reflected_camera_transform,
+    create_water_reflection_target, decode_raw_rgba_for_paint, main_camera_render_layers,
+    raycast_bdy_paint_uv, spawn_water_reflection_camera, stamp_paint_damage_rgba,
+    water_surface_render_layers,
 };
 use i82_sim::modes::GameMode;
 use i82_sim::pedestrian::{ControlMode, HANDGUN_INTERVAL, ROLL_DURATION};
@@ -2516,7 +2517,8 @@ impl SkidSample {
             let mount = v.spec.wheel_offsets[i];
             let probe = v.position + v.rotation * mount.with_y(v.wheel_travel[i]);
             let ground = ground_at(probe);
-            (probe.with_y(ground.height + 0.05), ground.surface_index)
+            // Above the crossings, which are lifted 5 cm, and below oil and fire.
+            (probe.with_y(ground.height + 0.07), ground.surface_index)
         });
         // Align the tread across travel even when the chassis is sliding sideways.
         let lateral = v.velocity.cross(Vec3::Y).normalize_or(v.right());
@@ -4045,6 +4047,45 @@ pub fn clamp_camera_against_world(
     }
 }
 
+fn inside_car(
+    spec: &i82_sim::vehicle::VehiclePhysicsSpec,
+    pos: Vec3,
+    rot: Quat,
+    eye: Vec3,
+) -> bool {
+    let p = rot.inverse() * (eye - pos);
+    p.cmpge(spec.bbox_min - 0.3).all() && p.cmple(spec.bbox_max + 0.3).all()
+}
+
+/// A car leaning on a rock has no room behind it for the camera: the steepest arm that is needed
+/// to get clear, looking down at the car.
+fn view_from_above(
+    world: &i82_sim::world::SimWorld,
+    spec: &i82_sim::vehicle::VehiclePhysicsSpec,
+    pos: Vec3,
+    rot: Quat,
+    behind: Vec3,
+) -> (Vec3, Vec3) {
+    let middle = pos + rot * spec.bbox_center;
+    let ground = (world.terrain.sample_height(middle.x, middle.z)).unwrap_or(middle.y);
+    let from = middle.with_y(middle.y.max(ground + 0.5));
+    let length = behind.distance(middle).max(4.0);
+    let back = (behind - middle).with_y(0.0).normalize_or(Vec3::NEG_Z);
+    let arm = |degrees: f32| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let to = from + (back * cos + Vec3::Y * sin) * length;
+        let free = world.camera_ray_fraction(from, to).unwrap_or(1.0);
+        from.lerp(to, (free - 0.5 / length).max(0.0))
+    };
+    let roomy = |eye: &Vec3| eye.distance(from) >= 3.5 && !inside_car(spec, pos, rot, *eye);
+    let eye = [35.0, 50.0, 65.0]
+        .into_iter()
+        .map(arm)
+        .find(roomy)
+        .unwrap_or(from + (back * 0.1 + Vec3::Y) * length);
+    (eye, middle)
+}
+
 /// Far behind the car, a rise in the ground can stand in the way: stops the camera in front of it.
 fn in_front_of_hills(world: &i82_sim::world::SimWorld, pivot: Vec3, eye: Vec3) -> Vec3 {
     let steps = pivot.distance(eye).ceil().max(1.0) as i32;
@@ -4256,6 +4297,9 @@ pub fn chase_camera_pose_from_sim(sim_res: &ActiveSim) -> (Vec3, Vec3) {
             let pivot = pos + Vec3::Y * (v.spec.half_height * 0.78 + 0.30);
             let eye = clamp_camera_against_world(&sim.world, pivot, raw_pos);
             if matches!(mode, CameraMode::Chase | CameraMode::FreeCam) {
+                if inside_car(&v.spec, pos, rot, eye) {
+                    return view_from_above(&sim.world, &v.spec, pos, rot, raw_pos);
+                }
                 (eye, eye + (target - raw_pos))
             } else {
                 (eye, target)
@@ -4583,6 +4627,7 @@ pub fn step_simulation_system(
             if let (Some(bank), Some(assets)) =
                 (audio_bank.as_deref_mut(), audio_assets.as_deref_mut())
             {
+                bank.loops_silenced();
                 let (effective_music_track, mission_music_paused) = resolve_mission_music_state(
                     sim_res.session.world.music_track,
                     sim_res
@@ -8509,12 +8554,16 @@ pub fn sync_cockpit_lamps_system(
             i82_render::CockpitLampKind::Suspension => damage[2],
             i82_render::CockpitLampKind::Brake => damage[3],
         };
-        // Preview shots of this cockpit show every lamp in place, so an idle one is only dim.
+        // Preview shots of this cockpit show idle damage lamps dark red and idle threat lamps
+        // dark yellow. The pictures are grey, the colour comes from here (0x101417e1).
         vis.set_if_neq(Visibility::Inherited);
-        let color = if lit {
-            Color::WHITE
-        } else {
-            Color::srgb(0.38, 0.38, 0.38)
+        use i82_render::CockpitLampKind as Lamp;
+        let color = match lamp.kind {
+            Lamp::Heat if lit && v.threats.warnings[1] < 2 => Color::srgb(1.0, 1.0, 0.0),
+            Lamp::Radar if lit && v.threats.warnings[0] < 2 => Color::srgb(1.0, 1.0, 0.0),
+            _ if lit => Color::srgb(1.0, 0.0, 0.0),
+            Lamp::Acid | Lamp::Fire | Lamp::Heat | Lamp::Radar => Color::srgb(0.5, 0.45, 0.0),
+            _ => Color::srgb(0.55, 0.0, 0.03),
         };
         if materials
             .get(&mat_handle.0)
@@ -8746,10 +8795,17 @@ pub fn sync_cockpit_lamps_system(
         } else {
             0
         };
-        if dir == 0 {
-            vis.set_if_neq(Visibility::Hidden);
-        } else {
-            vis.set_if_neq(Visibility::Inherited);
+        // Without a target the glass is black; the dashboard has a hole behind it.
+        vis.set_if_neq(Visibility::Inherited);
+        let glass = if dir == 0 { Color::BLACK } else { Color::WHITE };
+        if materials
+            .get(&mat_handle.0)
+            .is_some_and(|m| m.base_color != glass)
+            && let Some(mut mat) = materials.get_mut(&mat_handle.0)
+        {
+            mat.base_color = glass;
+        }
+        if dir != 0 {
             tf.scale.x = arrow.base_scale.x.abs() * f32::from(dir);
             if let Some(mut mat) = materials.get_mut(&mat_handle.0) {
                 let scroll = (t * 1.8).fract();
@@ -9052,6 +9108,80 @@ pub fn sync_vehicle_lights_system(
         tf.translation = car.affine().inverse().transform_point3(pos + to_cam * near);
         tf.rotation = car_rot.inverse() * cam_rot * roll;
         tf.scale = Vec3::splat(lamp.kind.size() * (1.0 - near));
+    }
+}
+
+/// Street lamps glow to all sides and end between 72 and 88 m, like the lamps of cars.
+#[allow(clippy::type_complexity)]
+pub fn sync_street_lamps_system(
+    active_sim: Option<Res<ActiveSim>>,
+    mut frame: Local<usize>,
+    cam_q: Query<
+        &GlobalTransform,
+        (
+            With<Camera3d>,
+            Without<RearViewMirrorCamera>,
+            Without<WaterReflectionCamera>,
+        ),
+    >,
+    parents: Query<&GlobalTransform>,
+    mut lamps: Query<
+        (
+            &ChildOf,
+            &mut StreetLampGlow,
+            &mut Transform,
+            &mut Visibility,
+            &mut Mesh3d,
+        ),
+        Without<Camera3d>,
+    >,
+) {
+    let (Some(sim), Ok(cam)) = (active_sim, cam_q.single()) else {
+        return;
+    };
+    let world = &sim.session.world;
+    *frame += 1;
+    let (_, cam_rot, cam_pos) = cam.to_scale_rotation_translation();
+    for (i, (parent, mut lamp, mut tf, mut vis, mut mesh)) in lamps.iter_mut().enumerate() {
+        let Ok(base) = parents.get(parent.parent()) else {
+            continue;
+        };
+        let pos = base.transform_point(lamp.anchor);
+        let to_cam = cam_pos - pos;
+        let depth = -to_cam.dot(cam.forward().into());
+        if !(2.0..88.0).contains(&depth) {
+            vis.set_if_neq(Visibility::Hidden);
+            lamp.seen = false;
+            continue;
+        }
+        // The sight line stops short of the lamp's own post. Every fourth frame is enough.
+        if (*frame + i).is_multiple_of(4) {
+            let end = pos + to_cam * (1.0 / to_cam.length()).min(1.0);
+            lamp.seen = world.solid_ray_fraction(cam_pos, end).is_none()
+                && (1..=6).all(|step| {
+                    let p = cam_pos.lerp(end, step as f32 / 7.0);
+                    p.y >= world.sample_ground(p).height
+                });
+        }
+        if !lamp.seen {
+            vis.set_if_neq(Visibility::Hidden);
+            continue;
+        }
+        vis.set_if_neq(Visibility::Inherited);
+        let shine = ((88.0 - depth) / 16.0).min(1.0);
+        let levels = lamp.quads.len();
+        let quad = &lamp.quads[((shine * levels as f32) as usize).min(levels - 1)];
+        if mesh.0 != *quad {
+            mesh.0 = quad.clone();
+        }
+        // A meter nearer and smaller to match, so the lamp itself does not cut the glow.
+        let near = 1.0 / to_cam.length().max(2.0);
+        tf.translation = base
+            .affine()
+            .inverse()
+            .transform_point3(pos + to_cam * near);
+        tf.rotation = base.rotation().inverse() * cam_rot;
+        tf.scale = Vec3::splat(10.0 * (1.0 - near));
     }
 }
 
@@ -13450,7 +13580,8 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
                     spawn_sbx_vfx_system.after(step_simulation_system),
                     sync_dynamic_lights_system.after(spawn_sbx_vfx_system),
                 ),
-                sync_vehicle_lights_system.after(sync_sim_visuals_system),
+                (sync_vehicle_lights_system, sync_street_lamps_system)
+                    .after(sync_sim_visuals_system),
                 (
                     animate_pedestrian_rig_system.after(sync_remote_pedestrians_system),
                     animate_mortar_rigs_system.after(sync_sim_visuals_system),
@@ -17168,7 +17299,8 @@ mod wasm_entry {
                     spawn_sbx_vfx_system.after(step_simulation_system),
                     sync_dynamic_lights_system.after(spawn_sbx_vfx_system),
                 ),
-                sync_vehicle_lights_system.after(sync_sim_visuals_system),
+                (sync_vehicle_lights_system, sync_street_lamps_system)
+                    .after(sync_sim_visuals_system),
                 (
                     animate_pedestrian_rig_system.after(sync_remote_pedestrians_system),
                     animate_mortar_rigs_system.after(sync_sim_visuals_system),
@@ -17687,7 +17819,7 @@ mod tests {
         car.speed_mps = 20.0;
         car.skidding = true;
         let contact = SkidSample::from_vehicle(&car, ground).unwrap();
-        assert_eq!(contact.centers[0].y, 4.05);
+        assert_eq!(contact.centers[0].y, 4.07);
         car.skidding = false;
         assert!(SkidSample::from_vehicle(&car, ground).is_none());
         car.skidding = true;
@@ -18393,6 +18525,64 @@ mod tests {
         assert!(tape1.mission_runtime.is_some());
         assert!(tape1.mode_runtime.race.is_none());
         assert_eq!(tape1.player_control, ControlMode::OnFoot);
+    }
+
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn the_chase_camera_stays_out_of_a_car_that_leans_on_a_rock() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&dir) else {
+            return;
+        };
+        let msa = parse_msa(&decode_i82_text(&vfs.read_bytes("t12.msa").unwrap())).unwrap();
+        let mrm = MrmTerrain::parse(&vfs.read_bytes(&msa.terrain_file).unwrap()).unwrap();
+        let sim = SimSession::from_arena_with_mode(
+            "m10.msa",
+            &msa,
+            mrm,
+            &vfs,
+            None,
+            GameMode::KillFest,
+            true,
+        );
+        let spec = &sim.vehicles[0].spec;
+        let (mut hidden, mut total) = (0, 0);
+        for i in 0..40 * 40 * 8 {
+            let at = Vec3::new(
+                1600.0 + (i % 40) as f32 * 2.0,
+                0.0,
+                1580.0 + (i / 40 % 40) as f32 * 2.0,
+            );
+            let Some(height) = sim.world.terrain.sample_height(at.x, at.z) else {
+                continue;
+            };
+            let ground = sim.world.sample_ground(at.with_y(height + 1.0));
+            let heading = (i / 1600) as f32 * std::f32::consts::FRAC_PI_4;
+            let rot =
+                Quat::from_rotation_arc(Vec3::Y, ground.normal) * Quat::from_rotation_y(heading);
+            let pos = at.with_y(height + 0.1);
+            let (raw, _) = retail_chase_view(
+                spec,
+                pos,
+                rot,
+                {
+                    let f = rot * Vec3::Z;
+                    f.x.atan2(f.z)
+                },
+                0.1745,
+            );
+            let pivot = pos + Vec3::Y * (spec.half_height * 0.78 + 0.30);
+            let eye = clamp_camera_against_world(&sim.world, pivot, raw);
+            total += 1;
+            if inside_car(spec, pos, rot, eye) {
+                hidden += 1;
+                let (eye, target) = view_from_above(&sim.world, spec, pos, rot, raw);
+                assert!(!inside_car(spec, pos, rot, eye), "{pos} {heading}");
+                assert!(eye.distance(target) > 3.0, "{pos} {heading}");
+            }
+        }
+        println!("CAMERA {hidden} of {total}");
+        assert!(hidden > 0);
     }
 
     #[test]
@@ -21349,7 +21539,7 @@ Vehicle_Data {
             sync_regen_glow_system,
             sync_hand_light_system,
             sync_blown_wheel_materials_system,
-            sync_vehicle_lights_system,
+            (sync_vehicle_lights_system, sync_street_lamps_system),
             animate_world_props_and_uvs_system,
             step_vfx_and_extras_system,
             sync_world_name_labels_system,

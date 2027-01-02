@@ -793,6 +793,8 @@ pub struct ShellState {
     pub dragged_from: Option<crate::shell::drag::BayCell>,
     /// The garage shows the maker's text for the selected part.
     pub part_info: bool,
+    /// Garage: show the whole description of the car instead.
+    pub car_info: bool,
     pub profanity_vo: bool,
     pub subtitles_enabled: bool,
     /// Lost Feature: shows each bot's plan next to its name.
@@ -940,6 +942,7 @@ impl ShellState {
             delete_confirm: None,
             dragged_from: None,
             part_info: false,
+            car_info: false,
             completed_missions: Vec::new(),
             last_trip_mission: None,
             trip_save_slots: std::array::from_fn(|_| None),

@@ -350,6 +350,7 @@ pub fn spawn_arena(
     textures.night = crate::night::is_night(&msa.world);
     textures.pavement = crate::night::Pavement::for_arena(cfg, &msa.world);
     commands.insert_resource(crate::night::WetArena::from(textures.pavement));
+    let mut street_lamps: Option<Option<crate::model::StreetLampArt>> = None;
     let mut night_lights = crate::night::NightLightBuilder::new(cfg, &msa_name, &msa.world);
 
     let mut stf_cache = HashMap::new();
@@ -671,6 +672,24 @@ pub fn spawn_arena(
                         let owner = maybe_ent.filter(|_| is_breakable_prop || is_named_actor);
                         let neon = &mut textures.neon;
                         night_lights.add(geom, model, stf_def, tf, owner, neon, vfs);
+                    }
+                    for head in crate::night::lamp_heads(model) {
+                        let art = street_lamps.get_or_insert_with(|| {
+                            crate::model::StreetLampArt::new(
+                                vfs,
+                                &mut textures,
+                                meshes,
+                                materials,
+                                images,
+                            )
+                        });
+                        let (parent, at) = match maybe_ent {
+                            Some(e) if is_breakable_prop || is_named_actor => (e, head),
+                            _ => (root, tf.transform_point(head)),
+                        };
+                        if let Some(art) = art {
+                            art.spawn(commands, parent, at);
+                        }
                     }
                     if let Some(ent) = maybe_ent {
                         if is_named_actor {
@@ -1046,8 +1065,10 @@ mod tests {
         // includes every split UV island, in deterministic chunk order.
         let colors = |world: &mut World, root: Entity, meshes: &Assets<Mesh>| {
             let mut out = Vec::new();
-            let mut ground =
-                world.query_filtered::<(&Mesh3d, &ChildOf), Without<crate::SkyFollowCamera>>();
+            let mut ground = world.query_filtered::<(&Mesh3d, &ChildOf), (
+                Without<crate::SkyFollowCamera>,
+                Without<crate::StreetLampGlow>,
+            )>();
             for (handle, parent) in ground.iter(world) {
                 if parent.parent() == root
                     && let Some(VertexAttributeValues::Float32x4(rgb)) = meshes
@@ -1602,7 +1623,10 @@ mod tests {
             let (mut world, fog) = spawn_test_arena(level, &vfs, &I82RenderConfig::default());
             // Lamp glows are over-bright on purpose, to match retail's blend on screen colors.
             let lamps: Vec<_> = world
-                .query_filtered::<&MeshMaterial3d<StandardMaterial>, With<crate::VehicleLamp>>()
+                .query_filtered::<&MeshMaterial3d<StandardMaterial>, Or<(
+                    With<crate::VehicleLamp>,
+                    With<crate::StreetLampGlow>,
+                )>>()
                 .iter(&world)
                 .map(|m| m.0.id())
                 .collect();

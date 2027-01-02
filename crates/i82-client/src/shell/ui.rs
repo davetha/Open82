@@ -265,6 +265,7 @@ pub enum ShellAction {
     GarageClearSpace,
     GarageRestoreStock,
     GarageTogglePartInfo,
+    GarageToggleCarInfo,
     GarageRevert,
     GarageSaveVdf,
     GarageLoadVdf,
@@ -4534,6 +4535,29 @@ fn render_garage_screen(
             C_PHOSPHOR,
             chrome,
         );
+    } else if shell.car_info {
+        for (text, size, color) in [
+            (car.name.clone(), 11.5, C_AMBER),
+            (plain_punctuation(car.description.trim()), 9.5, C_PHOSPHOR),
+        ] {
+            commands.spawn((
+                ChildOf(info_box),
+                Text::new(text),
+                TextFont {
+                    font_size: FontSize::Px(size),
+                    ..default()
+                },
+                TextColor(color),
+            ));
+        }
+        spawn_small_btn(
+            commands,
+            info_box,
+            "Back to car",
+            ShellAction::GarageToggleCarInfo,
+            C_PHOSPHOR,
+            chrome,
+        );
     } else {
         commands.spawn((
             ChildOf(info_box),
@@ -4698,14 +4722,30 @@ fn render_garage_screen(
                     ),
                 ],
             ));
-            spawn_small_btn(
-                commands,
-                info_box,
-                "About this part",
+        }
+        let about = commands
+            .spawn((
+                ChildOf(info_box),
+                Node {
+                    width: Val::Percent(100.0),
+                    column_gap: Val::Px(4.0),
+                    ..default()
+                },
+            ))
+            .id();
+        let about_car = !desc_trim.is_empty();
+        for (label, action, _) in [
+            ("About car", ShellAction::GarageToggleCarInfo, about_car),
+            (
+                "About part",
                 ShellAction::GarageTogglePartInfo,
-                C_MINT,
-                chrome,
-            );
+                selected_wp.is_some(),
+            ),
+        ]
+        .into_iter()
+        .filter(|b| b.2)
+        {
+            spawn_small_btn(commands, about, label, action, C_MINT, chrome);
         }
     }
 

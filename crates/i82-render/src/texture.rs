@@ -85,6 +85,14 @@ impl TextureCache {
             let name = m.texture_name.as_deref().unwrap_or_default().as_bytes();
             name.get(..2).is_some_and(|p| p.eq_ignore_ascii_case(b"lv"))
         };
+        // The cockpit (`vp_*`) is as bright at night as by day.
+        let cockpit = mat
+            .texture_name
+            .as_deref()
+            .is_some_and(|n| n.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("vp_")));
+        if cockpit {
+            return true;
+        }
         let relit = self.neon_lights || (self.realism.detailed_buildings && vegas(mat));
         mat.flags & (MAT_FLAG_UNLIT | MAT_FLAG_ADDITIVE) != 0
             && !(relit && self.neon.is_unlit_wall(mat, vfs))

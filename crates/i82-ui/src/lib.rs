@@ -745,6 +745,19 @@ fn limit_line_stop(line: &str) -> Option<f32> {
     tabular_stops(line.len() - shown.len()).get(column).copied()
 }
 
+/// Driver, car and numbers of a row. The lone limit is one text, however long.
+fn tabular_cells(clean: &str, limit: bool) -> (&str, &str, Vec<&str>) {
+    if limit {
+        return ("", "", vec![clean.trim()]);
+    }
+    // A driver can be without a car name; the numbers still belong in their columns.
+    (
+        clean[..18].trim(),
+        clean[18..43].trim(),
+        split_tabular_tail(&clean[43..]),
+    )
+}
+
 /// Rasterizes a scoreboard table row using retail proportional `font.met` glyphs snapped to
 /// fixed pixel column stops so headers and numeric stats align vertically across every mode.
 pub fn rasterize_retail_font_tabular_line(
@@ -761,10 +774,7 @@ pub fn rasterize_retail_font_tabular_line(
     }
     let limit = limit_line_stop(text);
     let indented = clean.starts_with("  ");
-    let col0 = clean[..18].trim();
-    let col1 = clean[18..43].trim();
-    // A driver can be without a car name; the numbers still belong in their columns.
-    let tail_cols = split_tabular_tail(&clean[43..]);
+    let (col0, col1, tail_cols) = tabular_cells(&clean, limit.is_some());
     if (limit.is_none() && col0.is_empty() && col1.is_empty()) || tail_cols.is_empty() {
         return rasterize_retail_font_line(&clean, metrics, atlas_rgba);
     }
@@ -5539,7 +5549,8 @@ fn update_driving_hud_images_and_radar(
 
     // H1 / NH9: percentage-relative radar blips inside viewport-scaled circular radar panel.
     // Hide blips on foot or engine off; blink trout & hot-potato carriers at retail 4 Hz.
-    const MAX_RADAR_RADIUS_PCT: f32 = 42.0;
+    // The green disc of `zr8dt001.tga` ends at 40.6 %, so a dot at the rim stays on it.
+    const MAX_RADAR_RADIUS_PCT: f32 = 37.0;
     let radar_active = snap.control_mode != ControlMode::OnFoot && snap.engine_running;
     let blink_4hz_on = ((t_now * 8.0) as u32).is_multiple_of(2);
 
@@ -7445,6 +7456,10 @@ mod tests {
         assert_eq!(limit_line_stop(&line(48, 4)), Some(512.0));
         assert_eq!(limit_line_stop(&line(48, 3)), Some(544.0));
         assert_eq!(limit_line_stop("Player            Vehicle"), None);
+        // A long sum of money reaches into the column before it.
+        let sum = format!("{:>51}{:4}", "(1600.00)", "");
+        assert!(limit_line_stop(&sum).is_some());
+        assert_eq!(tabular_cells(&sum, true), ("", "", vec!["(1600.00)"]));
     }
 
     #[test]

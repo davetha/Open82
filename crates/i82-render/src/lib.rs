@@ -264,6 +264,16 @@ pub struct VehicleLamp {
     pub quads: std::sync::Arc<[Handle<Mesh>]>,
 }
 
+/// The 10 m glow of a street lamp (`0x1010c9b0`), at the tip of the cone in its model. It
+/// shines the same to all sides, day and night, and hides behind walls.
+#[derive(Component, Debug, Clone)]
+pub struct StreetLampGlow {
+    pub anchor: Vec3,
+    pub quads: std::sync::Arc<[Handle<Mesh>]>,
+    /// Nothing solid stands between the lamp and the camera.
+    pub seen: bool,
+}
+
 /// Retail DLL `0x10057668` / `0x10113bba` (R4): single white projected headlight `SpotLight`
 /// anchored at the chassis SBX `HLGTL` node origin (`+X` left, `+Z` forward), active on the
 /// local player vehicle when `v.headlights_lit()` is true.
