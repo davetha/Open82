@@ -524,6 +524,11 @@ pub struct BotWalker {
     pub roll: f32,
     #[serde(default)]
     pub airborne: bool,
+    /// Where the fall counts from, and the car that threw him.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fall: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thrower: Option<u32>,
 }
 
 fn walker_health() -> f32 {
@@ -2114,13 +2119,17 @@ impl SimSession {
         driver: Option<&roster::Driver>,
         vfs: &dyn VfsProvider,
     ) -> (VehiclePhysicsSpec, Vec<WeaponSlot>, Vec<WeaponSlot>, f32) {
-        let (mut spec, mut weapons, mut specials, mut contact) = load_session_vehicle(
-            roster::vehicle(driver, slot),
-            vfs,
-            &self.catalog,
-            driver.is_none_or(|d| d.vdf.is_none()),
-            self.mission_runtime.is_none() && self.local_peer_id.is_none(),
-        );
+        let solo = self.mission_runtime.is_none() && self.local_peer_id.is_none();
+        let load = |armed| {
+            let car = roster::vehicle(driver, slot);
+            load_session_vehicle(car, vfs, &self.catalog, armed, solo)
+        };
+        let (mut spec, mut weapons, mut specials, mut contact) =
+            load(driver.is_none_or(|d| d.vdf.is_none()));
+        // A car of the player's choice comes bare from the factory.
+        if solo && weapons.is_empty() && specials.is_empty() {
+            (spec, weapons, specials, contact) = load(true);
+        }
         apply_map_restrictions(
             &self.world.restrictions,
             &mut spec,
@@ -2410,6 +2419,8 @@ impl SimSession {
                     health: b.ped.health,
                     roll: b.ped.roll_timer,
                     airborne: !b.ped.grounded,
+                    fall: b.ped.fall_origin,
+                    thrower: b.ped.thrown_by.map(|id| self.to_wire_vid(id)),
                 }),
         }
     }

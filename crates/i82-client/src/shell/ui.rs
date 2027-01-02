@@ -419,6 +419,48 @@ pub struct PadMenu {
     /// Window position in physical pixels, until the mouse moves again.
     at: Option<Vec2>,
     mouse: Option<Vec2>,
+    screen: Option<ShellScreen>,
+    /// Centre and size of a picture button it stands on, in layout pixels.
+    framed: Option<(Vec2, Vec2)>,
+}
+
+/// The frame around a picture button. Its own highlight is only a brighter lamp, and with a
+/// controller there is no pointer.
+#[derive(Component)]
+pub struct PadFrame;
+
+pub fn pad_frame_system(
+    mut commands: Commands,
+    pad: Res<PadMenu>,
+    mut frame: Query<(Entity, &mut Node), With<PadFrame>>,
+) {
+    let Some((at, size)) = pad.framed else {
+        for (entity, _) in &frame {
+            commands.entity(entity).despawn();
+        }
+        return;
+    };
+    let corner = at - size * 0.5;
+    let node = Node {
+        position_type: PositionType::Absolute,
+        left: Val::Px(corner.x),
+        top: Val::Px(corner.y),
+        width: Val::Px(size.x),
+        height: Val::Px(size.y),
+        border: UiRect::all(Val::Px(2.0)),
+        ..default()
+    };
+    if let Ok((_, mut now)) = frame.single_mut() {
+        now.set_if_neq(node);
+    } else {
+        commands.spawn((
+            PadFrame,
+            node,
+            BorderColor::all(C_AMBER),
+            GlobalZIndex(i32::MAX),
+            Pickable::IGNORE,
+        ));
+    }
 }
 
 /// The nearest button in that direction; distance off the line counts four times.
@@ -544,9 +586,14 @@ pub fn shell_pointer_hit_test_system(
         return;
     };
     let (step, pad_press) = (pad.step.take(), std::mem::take(&mut pad.press));
+    pad.framed = None;
     if !shell.open {
         pad.at = None;
         return;
+    }
+    if pad.screen != Some(shell.screen) {
+        pad.screen = Some(shell.screen);
+        pad.at = None;
     }
     let modal_active = shell.open_dropdown.is_some();
     let Ok(win) = window_q.single() else {
@@ -624,6 +671,10 @@ pub fn shell_pointer_hit_test_system(
         let is_backdrop = matches!(action, ShellAction::CloseDropdown);
         if inside && !is_backdrop && now_hovered_key.is_none() {
             now_hovered_key = Some(format!("{action:?}"));
+        }
+        if inside && pad.at.is_some() && sprite_btn.is_some() {
+            let scale = computed.inverse_scale_factor();
+            pad.framed = Some((transform.translation * scale, computed.size() * scale));
         }
         if let (Some(sb), Some(mut img)) = (sprite_btn, maybe_img) {
             let want = if inside && held {
@@ -2695,19 +2746,32 @@ fn render_instant_action_screen(
                     },
                 ))
                 .id();
-            spawn_cycle_row(
+            spawn_setting_row(
                 commands,
                 skill_wrap,
                 &format!("B{} {}", idx + 1, bot.name),
                 &format!("L{}", bot.aggression + 1),
-                ShellAction::CycleCustomBotLevel(idx, -1),
-                ShellAction::CycleCustomBotLevel(idx, 1),
+                None,
+                20.0,
+                [-1, 1].map(|d| ShellAction::CycleCustomBotLevel(idx, d)),
                 chrome,
             );
-            let car_short = bot.vdf_file.trim_end_matches(".vdf");
+            // Both go to the next line together.
+            let pair = commands
+                .spawn((
+                    ChildOf(row),
+                    Node {
+                        column_gap: Val::Px(4.0),
+                        ..default()
+                    },
+                ))
+                .id();
+            let car_short = (vehicles.iter())
+                .find(|v| v.vdf.eq_ignore_ascii_case(&bot.vdf_file))
+                .map_or(bot.vdf_file.as_str(), |v| v.name.as_str());
             spawn_small_btn(
                 commands,
-                row,
+                pair,
                 car_short,
                 ShellAction::CycleCustomBotVehicle(idx),
                 C_MINT,
@@ -2721,7 +2785,7 @@ fn render_instant_action_screen(
             };
             spawn_small_btn(
                 commands,
-                row,
+                pair,
                 &team,
                 ShellAction::CycleCustomBotTeam(idx),
                 C_AMBER,
@@ -9123,7 +9187,16 @@ fn spawn_cycle_row(
     next: ShellAction,
     chrome: &ShellChromeSprites,
 ) {
-    spawn_setting_row(commands, parent, label, value, None, [prev, next], chrome);
+    spawn_setting_row(
+        commands,
+        parent,
+        label,
+        value,
+        None,
+        170.0,
+        [prev, next],
+        chrome,
+    );
 }
 
 fn spawn_volume_row(
@@ -9138,15 +9211,27 @@ fn spawn_volume_row(
     let lit = (percent as f32 / 10.0).round() as usize;
     let lamps = chrome.lamps.get(lit).cloned();
     let value = format!("{percent}%");
-    spawn_setting_row(commands, parent, label, &value, lamps, [prev, next], chrome);
+    let width = if lamps.is_some() { 36.0 } else { 170.0 };
+    spawn_setting_row(
+        commands,
+        parent,
+        label,
+        &value,
+        lamps,
+        width,
+        [prev, next],
+        chrome,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_setting_row(
     commands: &mut Commands,
     parent: Entity,
     label: &str,
     value: &str,
     lamps: Option<Handle<Image>>,
+    value_width: f32,
     [prev, next]: [ShellAction; 2],
     chrome: &ShellChromeSprites,
 ) {
@@ -9186,7 +9271,6 @@ fn spawn_setting_row(
         ))
         .id();
     spawn_small_btn(commands, ctrls, "<", prev, C_PHOSPHOR, chrome);
-    let value_width = if lamps.is_some() { 36.0 } else { 170.0 };
     if let Some(image) = lamps {
         commands.spawn((
             ChildOf(ctrls),

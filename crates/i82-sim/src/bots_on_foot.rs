@@ -62,6 +62,10 @@ impl BotOnFoot {
 impl SimSession {
     /// The host before us left while this bot was walking: it goes on from the pose we saw.
     pub(crate) fn adopt_walking_bot(&mut self, index: usize) {
+        let walker = self.remote_walkers.remove(&self.vehicles[index].id);
+        let thrower = (walker.as_ref())
+            .and_then(|w| w.thrower)
+            .map(|id| self.from_wire_vid(id));
         let car = &mut self.vehicles[index];
         let Some(at) = (self.remote_pedestrians.iter()).position(|p| p.peer_id == car.id) else {
             return;
@@ -78,11 +82,13 @@ impl SimSession {
             driver_team: Some(car.team),
             ..Default::default()
         };
-        if let Some(walker) = self.remote_walkers.remove(&car.id) {
+        if let Some(walker) = walker {
             ped.health = walker.health.clamp(0., ped.health);
             ped.roll_timer = walker.roll.clamp(0., crate::pedestrian::ROLL_DURATION);
             ped.roll_dir = if seen.anim == 3 { -1. } else { 1. };
             ped.grounded = !walker.airborne;
+            ped.fall_origin = walker.fall.filter(|y| y.is_finite());
+            ped.thrown_by = thrower;
         }
         if seen.is_dead() || ped.health <= 0. {
             ped.health = 0.;

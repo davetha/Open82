@@ -731,11 +731,8 @@ pub fn spawn_arena(
                         }
                         if stf_def.class == ObjectClass::TrafficLight {
                             let fwd = tf.rotation * Vec3::Z;
-                            let phase_offset = if fwd.z.abs() >= fwd.x.abs() {
-                                0.0
-                            } else {
-                                18.0
-                            };
+                            // 0x100bad2f, 0x100ba918: those facing along X start green.
+                            let phase_offset = if fwd.x.abs() > fwd.z.abs() { 0.0 } else { 18.0 };
                             commands.spawn((
                                 PointLight {
                                     color: Color::srgb(0.15, 1.0, 0.25),

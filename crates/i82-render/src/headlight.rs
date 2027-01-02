@@ -27,17 +27,59 @@ const SUN_DIRECTION: &str = "let L = (*light).direction_to_light.xyz;
     var derived_input = derive_lighting_input(N, V, L);";
 const FOG_DISTANCE: &str = "let distance = length(view_to_world);";
 
+/// Strength of a retail sun or ambient light whose screen value is this. The original adds its
+/// lights and multiplies them with the picture in screen values (0x10117510, 0x10176745); start
+/// of t04 and a picture of that place from 1999 agree.
+pub fn retail_level(screen: f32) -> f32 {
+    screen.clamp(0.0, 1.0).powf(SCREEN_GAMMA)
+}
+
+const SCREEN_GAMMA: f32 = 2.2;
+
 /// 0x1011097c: the square of the cosine, with no shine.
 fn with_retail_sun(source: &str) -> Option<String> {
+    let mark = RETAIL_SUN_MARK * 0.5;
     let sun = format!(
-        "if (*light).shadow_depth_bias < {:.1} {{
-        let facing = saturate(dot(N, (*light).direction_to_light.xyz));
-        return (*input).diffuse_color * (*light).color.rgb * facing * facing / 3.14159265;
+        "if (*light).shadow_depth_bias < {mark:.1} {{
+        return (*input).diffuse_color * {RETAIL_FULL_AMBIENT:.1}
+            * (pow(retail_light(N), vec3({SCREEN_GAMMA})) - pow(retail_ambient(), vec3({SCREEN_GAMMA})));
     }}
-    {SUN_DIRECTION}",
+    {SUN_DIRECTION}"
+    );
+    let sums = format!(
+        "
+fn retail_lit() -> bool {{
+    return view_bindings::lights.directional_lights[0].shadow_depth_bias < {mark:.1};
+}}
+
+fn retail_ambient() -> vec3<f32> {{
+    let level = view_bindings::lights.ambient_color.rgb / {RETAIL_FULL_AMBIENT:.1};
+    return pow(saturate(level), vec3(1.0 / {SCREEN_GAMMA}));
+}}
+
+fn retail_light(N: vec3<f32>) -> vec3<f32> {{
+    let sun = &view_bindings::lights.directional_lights[0];
+    let facing = saturate(dot(N, (*sun).direction_to_light.xyz));
+    let level = pow(saturate((*sun).color.rgb / {RETAIL_FULL_SUN:.1}), vec3(1.0 / {SCREEN_GAMMA}));
+    return saturate(retail_ambient() + level * facing * facing);
+}}
+"
+    );
+    (source.matches(SUN_DIRECTION).count() == 1)
+        .then(|| source.replace(SUN_DIRECTION, &sun) + &sums)
+}
+
+const AMBIENT_DIFFUSE: &str =
+    "let diffuse_ambient = EnvBRDFApprox(diffuse_color, F_AB(1.0, NdotV));";
+
+/// Bevy lets through 45 % of the ambient light. The original shows all of it.
+fn with_retail_ambient(source: &str) -> Option<String> {
+    let whole = format!(
+        "let retail = lights.directional_lights[0].shadow_depth_bias < {:.1};
+    let diffuse_ambient = select(EnvBRDFApprox(diffuse_color, F_AB(1.0, NdotV)), diffuse_color, retail);",
         RETAIL_SUN_MARK * 0.5
     );
-    (source.matches(SUN_DIRECTION).count() == 1).then(|| source.replace(SUN_DIRECTION, &sun))
+    (source.matches(AMBIENT_DIFFUSE).count() == 1).then(|| source.replace(AMBIENT_DIFFUSE, &whole))
 }
 
 fn with_flat_fog(source: &str) -> Option<String> {
@@ -97,6 +139,8 @@ fn patch_bevy_shaders(
             let source = s.source.as_str();
             if s.path.ends_with("pbr_lighting.wesl") {
                 Some(with_beam(source).and_then(|s| with_retail_sun(&s)))
+            } else if s.path.ends_with("pbr_ambient.wesl") {
+                Some(with_retail_ambient(source))
             } else if s.path.ends_with("pbr_functions.wesl") {
                 Some(with_flat_fog(source))
             } else if s.path.ends_with("render/fog.wesl") {
@@ -122,15 +166,16 @@ fn patch_bevy_shaders(
 }
 
 /// 0x10113b60: `0.5 * (1 - d²/R²)`, added to the vertex light before the picture is applied.
-/// That sum was made in gamma space. The gain is taken from a dim 0.2, a usual night level.
+/// That sum was made in screen values. Lights of the new presets count as a dim 0.2.
 fn with_beam(source: &str) -> Option<String> {
     let full = BEAM_INTENSITY / (4.0 * std::f32::consts::PI);
     let mark = 1.0 / (BEAM_RANGE * BEAM_RANGE);
     let beam = format!(
         "if abs((*light).color_inverse_square_range.w - {mark:e}) < 1e-9 {{
         let reach = saturate(1.0 - dot(light_to_frag, light_to_frag) * {mark:e});
+        let base = select(vec3(0.2), retail_light((*input).layers[LAYER_BASE].N), retail_lit());
         return (*input).diffuse_color * (*light).color_inverse_square_range.rgb / {full:.1}
-            * (pow(0.2 + 0.5 * reach, 2.2) - pow(0.2, 2.2)) * spot_attenuation / view_bindings::view.exposure;
+            * (pow(saturate(base + 0.5 * reach), vec3({SCREEN_GAMMA})) - pow(base, vec3({SCREEN_GAMMA}))) * spot_attenuation / view_bindings::view.exposure;
     }}
     {SPOT_RETURN}"
     );
@@ -152,6 +197,8 @@ mod tests {
     fn the_sun_and_fog_lines_are_replaced_once() {
         let sun = with_retail_sun(&format!("a {SUN_DIRECTION} b")).unwrap();
         assert!(sun.contains("facing * facing") && sun.contains("< -991.0"));
+        let ambient = with_retail_ambient(AMBIENT_DIFFUSE).unwrap();
+        assert!(ambient.contains("diffuse_color, retail)") && ambient.contains("< -991.0"));
         assert!(with_flat_fog(&format!("{FOG_DISTANCE}{FOG_DISTANCE}")).is_none());
         let fog = with_screen_fog(&format!("a {FOG_RAMP} b")).unwrap();
         assert!(fog.contains(FOG_RAMP) && fog.contains("mix(seen, fog, fog_color.a)"));

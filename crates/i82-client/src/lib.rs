@@ -6101,7 +6101,6 @@ pub fn step_simulation_system(
             position,
             ..
         } = ev
-            && Some(*vehicle_id) != driver
             && is_looping_weapon_wav(sound)
         {
             sim_res
@@ -6478,7 +6477,15 @@ pub fn step_simulation_system(
                     }
                     match class {
                         WeaponClass::Slug | WeaponClass::Cannon => {
-                            let kind = if *class == WeaponClass::Slug { 0 } else { 2 };
+                            // From the driver's seat the large flash of a gun on the own roof
+                            // would fill the windscreen.
+                            let inside = Some(*vehicle_id) == driver
+                                && sim_res.cam_mode == CameraMode::Interior;
+                            let kind = match class {
+                                WeaponClass::Slug => 0,
+                                _ if inside => 3,
+                                _ => 2,
+                            };
                             sim_res
                                 .pending_muzzle_flashes
                                 .push((*position, flash_rot, kind));
@@ -6664,6 +6671,14 @@ pub fn step_simulation_system(
                 if is_looping_weapon_wav(&s) && !active_weapon_loop_wavs.contains(&s) {
                     active_weapon_loop_wavs.push(s);
                 }
+            }
+        }
+    }
+    // The last round of a magazine is heard too.
+    if sim_res.session.player_control != ControlMode::OnFoot {
+        for (id, wav) in sim_res.gun_loops.keys() {
+            if Some(*id) == driver && !active_weapon_loop_wavs.contains(wav) {
+                active_weapon_loop_wavs.push(wav.clone());
             }
         }
     }
@@ -10440,8 +10455,7 @@ pub fn spawn_sbx_vfx_system(
         }
         let model_name = match kind {
             // On the disc, but no weapon uses it.
-            // From the driver's seat a gun on the roof would fill the windscreen with it.
-            2 if lost && sim_res.cam_mode != CameraMode::Interior => "mfcannon.sbx",
+            2 if lost => "mfcannon.sbx",
             2 | 3 => continue,
             1 => "mfrocket.sbx",
             _ => "mfmachgn.sbx",
@@ -13501,8 +13515,8 @@ pub fn process_pending_reload(
             } else if new_sim.session.mission_runtime.is_none() {
                 let sides = new_sim.session.mode_runtime.mode == GameMode::CaptureTheTrout
                     || new_sim.session.mode_runtime.team_count >= 2;
-                let team = if sides { preserved_team.max(1) } else { 0 };
-                apply_local_team_and_relocate(&mut new_sim.session, team);
+                // The bots are dealt out around a player on Blue.
+                apply_local_team_and_relocate(&mut new_sim.session, i32::from(sides));
             }
             new_sim.persisted_time_limit_min = preserved_time_limit;
             new_sim.persisted_condition_limit = preserved_condition_limit;
@@ -13619,7 +13633,9 @@ pub fn process_pending_reload(
                 }
                 sh.loading_progress = 1.0;
                 sh.loading_error = None;
-                sh.prev_match_over = new_sim.session.mode_runtime.match_over;
+                // The finished game is still there for the rest of this frame. Its result must
+                // not come up, or count, a second time.
+                sh.prev_match_over = true;
                 sh.dirty = true;
             }
             commands.insert_resource(new_sim);
@@ -18594,7 +18610,9 @@ const GUN_LOOP_HOLD_SECS: f32 = 0.25;
 /// Guns of other cars that sound for as long as they fire.
 fn gun_noises(sim: &ActiveSim, ear: Vec3, right: Vec3) -> Vec<(String, String, f32, f32)> {
     let mut out = Vec::new();
-    for ((id, wav), (_, fired_at)) in &sim.gun_loops {
+    let session = &sim.session;
+    let own = (session.player_vehicle_index()).map(|i| session.vehicles[i].id);
+    for ((id, wav), (_, fired_at)) in sim.gun_loops.iter().filter(|g| Some(g.0.0) != own) {
         let place = sim
             .session
             .vehicles

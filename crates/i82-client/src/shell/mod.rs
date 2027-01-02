@@ -72,7 +72,7 @@ impl Plugin for DynaDyneShellPlugin {
                 (
                     shell_net_and_art_poll_system,
                     shell_input_system,
-                    shell_pointer_hit_test_system,
+                    (shell_pointer_hit_test_system, ui::pad_frame_system).chain(),
                     drag::garage_drag_system,
                     lost_keys_system,
                     shell_button_system,

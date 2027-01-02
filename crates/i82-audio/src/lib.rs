@@ -763,7 +763,7 @@ pub fn event_audio_cue_with_pos_opts_for(
                 return None;
             }
             // 0x101bb845: only one's own paint sprayer makes a noise.
-            if mapped == "wpaidrop.wav" && local_player_vid.is_some_and(|me| me != *vehicle_id) {
+            if mapped == "wpaidrop.wav" && local_player_vid != Some(*vehicle_id) {
                 return None;
             }
             let min_int = if mapped == "wpaispla.wav" {
@@ -3228,7 +3228,7 @@ mod tests {
             projectile_id: None,
         };
         assert_eq!(
-            event_audio_cue(&paint_fire).map(|c| c.0),
+            event_audio_cue_with_pos_opts_for(&paint_fire, false, Some(1)).map(|c| c.0),
             Some("wpaidrop.wav".to_string())
         );
 

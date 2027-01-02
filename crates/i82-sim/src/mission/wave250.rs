@@ -1229,9 +1229,17 @@ fn wave352_a_wounded_bot_rolls_on_under_the_next_host() {
         health: 10.,
         roll: 0.5,
         airborne: false,
+        fall: Some(2040.),
+        thrower: Some(102),
     };
     guest.set_remote_walker(BOT, Some(walker));
     guest.set_mp_ai_config(1, 1, true, &vfs);
+    // 102 is this machine, whose own car is number 1.
+    let thrown = &guest.bots_on_foot[0].ped;
+    assert_eq!(
+        (thrown.fall_origin, thrown.thrown_by),
+        (Some(2040.), Some(1))
+    );
     for _ in 0..20 {
         guest.step(FIXED_DT, &PlayerCommand::default());
         assert!(!guest.vehicles.iter().any(|v| v.id == BOT && v.occupied));

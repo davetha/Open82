@@ -18,7 +18,9 @@ use i82_formats::image_fmt::{DecodedImage, decode_texture_by_ext, decode_tga};
 use i82_formats::mrm::MrmTerrain;
 use i82_vfs::VfsProvider;
 
-use crate::headlight::{FLAT_FOG_MARK, RETAIL_FULL_AMBIENT, RETAIL_FULL_SUN, RETAIL_SUN_MARK};
+use crate::headlight::{
+    FLAT_FOG_MARK, RETAIL_FULL_AMBIENT, RETAIL_FULL_SUN, RETAIL_SUN_MARK, retail_level,
+};
 use crate::texture::{TextureCache, TextureRole};
 use crate::{I82RenderConfig, RenderResult, SkyFollowCamera};
 
@@ -86,12 +88,11 @@ impl UndergroundLightingConfig {
         let light_color = |[r, g, b]: [u8; 3]| Color::srgb_u8(r, g, b);
         let surface_ambient_color = light_color(light.color_rgb);
         // Classic lights like the original: picture * (ambient + diffuse * (N·L)²), both limited
-        // to 0..1 (0x10117510). Old pictures of m10's sand (136-154 of 175) fit this as it is,
-        // without undoing the monitor curve.
+        // to 0..1 (0x10117510).
         let surface_ambient_brightness = if hdr_mode {
             (light.ambient * 1600.0).clamp(220.0, 950.0)
         } else {
-            RETAIL_FULL_AMBIENT * light.ambient.clamp(0.04, 1.0)
+            RETAIL_FULL_AMBIENT * retail_level(light.ambient.max(0.04))
         };
         // Strong light of one colour turns everything that colour in the HDR modes: on m12 a blue
         // car came out orange. Mix in some white there.
@@ -104,7 +105,7 @@ impl UndergroundLightingConfig {
         let surface_sun_illuminance = if hdr_mode {
             14_000.0 * light.diffuse.clamp(0.15, 1.5)
         } else {
-            RETAIL_FULL_SUN * light.diffuse.clamp(0.0, 1.0)
+            RETAIL_FULL_SUN * retail_level(light.diffuse)
         };
         let surface_fog_color = surface_fog(msa, cfg);
         let (sf_min, sf_max, _) = crate::effective_fog_range(&msa.world, cfg);
@@ -115,13 +116,13 @@ impl UndergroundLightingConfig {
         let underground_ambient_brightness = if hdr_mode {
             (ug_light.ambient * 1600.0).clamp(110.0, 500.0)
         } else {
-            RETAIL_FULL_AMBIENT * ug_light.ambient.clamp(0.01, 1.0)
+            RETAIL_FULL_AMBIENT * retail_level(ug_light.ambient.max(0.01))
         };
         let underground_sun_color = underground_ambient_color;
         let underground_sun_illuminance = if hdr_mode {
             14_000.0 * ug_light.diffuse.clamp(0.0, 1.5)
         } else {
-            RETAIL_FULL_SUN * ug_light.diffuse.clamp(0.0, 1.0)
+            RETAIL_FULL_SUN * retail_level(ug_light.diffuse)
         };
         let underground_fog_color = Color::srgb_u8(
             ug_fog.color_rgba[0],
