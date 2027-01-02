@@ -42,6 +42,8 @@ pub struct UndergroundLightingConfig {
     pub underground_sun_illuminance: f32,
     pub underground_fog_color: Color,
     pub underground_fog_range: (f32, f32),
+    /// How much of the picture full fog covers, above and below ground.
+    pub fog_strength: (f32, f32),
 }
 
 impl UndergroundLightingConfig {
@@ -155,6 +157,7 @@ impl UndergroundLightingConfig {
             underground_sun_illuminance,
             underground_fog_color,
             underground_fog_range,
+            fog_strength: (strength(fog.intensity), strength(ug_fog.intensity)),
         }
     }
 
@@ -1018,10 +1021,15 @@ fn surface_fog(msa: &MsaLevel, cfg: &I82RenderConfig) -> Color {
     }
 }
 
+/// `Fog_Intensity` is where the fog stops getting thicker, and zero turns it off (0x1016a976).
+fn strength(intensity: f32) -> f32 {
+    intensity.clamp(0.0, 1.0)
+}
+
 pub fn build_distance_fog(msa: &MsaLevel, cfg: &I82RenderConfig) -> DistanceFog {
     let (start, end, _) = crate::effective_fog_range(&msa.world, cfg);
     DistanceFog {
-        color: surface_fog(msa, cfg),
+        color: surface_fog(msa, cfg).with_alpha(strength(msa.world.fog.intensity)),
         falloff: FogFalloff::Linear { start, end },
         ..default()
     }

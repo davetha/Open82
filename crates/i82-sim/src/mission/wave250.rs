@@ -4,6 +4,7 @@ use crate::{
     FIXED_DT, PlayerCommand, SimEvent, SimSession,
     modes::GameMode,
     pedestrian::{ControlMode, PedestrianInput, PedestrianState},
+    weapons::{Projectile, WeaponClass},
 };
 use glam::{Quat, Vec3};
 
@@ -377,4 +378,45 @@ fn a_host_bot_walks_for_everyone_and_dies_by_a_guest() {
     }
     assert!(host.vehicles[vi].occupied && host.mp_bot_poses()[0].walker.is_none());
     assert!(host.remote_pedestrians.is_empty());
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave330_a_manned_gun_is_targeted_and_followed_by_a_missile() {
+    let mut sim = crate::tests::load_test_session_mode("t14", GameMode::KillFest, true).unwrap();
+    let rt = sim.mission_runtime.as_ref().unwrap();
+    let gun = (rt.targetable_bunkers().next()).expect("a gun").clone();
+    let pivot = rt.gun_pivot(gun.id).unwrap();
+    // Nobody else about, 100 m in front of the gun and facing it.
+    sim.vehicles.truncate(1);
+    sim.vehicle_weapons.truncate(1);
+    for other in sim
+        .mission_runtime
+        .iter_mut()
+        .flat_map(|rt| rt.bunkers_mut())
+    {
+        other.occupied = other.id == gun.id;
+    }
+    let car = &mut sim.vehicles[0];
+    car.position = Vec3::new(pivot.x, pivot.y, pivot.z - 100.);
+    car.rotation = Quat::IDENTITY;
+    car.team = gun.team + 1;
+    car.engine_running = true;
+    assert!(sim.ensure_enemy_target());
+    assert_eq!(sim.target_lock.targeted_vehicle_id, Some(gun.id));
+    let aim = sim.aimed_at(gun.id).unwrap();
+    assert_eq!(aim.position, pivot);
+
+    let mut shot = Projectile::handgun(1, sim.vehicles[0].id, pivot - Vec3::Z * 100., Vec3::X);
+    shot.class = WeaponClass::RadarMissile;
+    shot.velocity = Vec3::new(40., 0., 40.);
+    shot.max_speed = 80.;
+    shot.target_vehicle_id = Some(gun.id);
+    shot.flight.gun_at = Some(pivot);
+    let miss = (0..240).fold(f32::MAX, |near, _| {
+        crate::weapons::guide_missile(&mut shot, FIXED_DT, &mut sim.vehicles, &[]);
+        shot.position += shot.velocity * FIXED_DT;
+        near.min(shot.position.distance(pivot))
+    });
+    assert!(miss < 5., "missed by {miss} m");
 }

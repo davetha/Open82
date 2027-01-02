@@ -587,7 +587,6 @@ fn send_mp_chat_message(shell: &mut ShellState, net: &ShellNetClient) {
 
 #[allow(clippy::too_many_arguments)]
 fn shell_input_system(
-    time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     mut kb_events: MessageReader<KeyboardInput>,
     mut shell: Option<ResMut<ShellState>>,
@@ -1849,16 +1848,8 @@ fn shell_button_system(
                 shell.dropdown_page = 0;
                 shell.dirty = true;
             }
-            ShellAction::DropdownPage(d) => {
-                let count = match shell.open_dropdown {
-                    Some(DropdownId::IaArena | DropdownId::HostArena) => {
-                        shell.available_arenas(&catalog).len()
-                    }
-                    Some(DropdownId::IaVehicle) => shell.available_vehicles(&catalog).len(),
-                    _ => 1,
-                };
-                let pages = count.div_ceil(16).max(1) as i32;
-                shell.dropdown_page = (shell.dropdown_page as i32 + d).rem_euclid(pages) as usize;
+            ShellAction::DropdownPage(page) => {
+                shell.dropdown_page = page;
                 shell.dirty = true;
             }
             ShellAction::SelectDropdownOption(id, idx) => {

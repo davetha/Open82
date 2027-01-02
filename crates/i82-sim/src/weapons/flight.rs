@@ -15,6 +15,9 @@ pub struct FlightState {
     /// Bounced off a shield: the sweep must not reach back into that car.
     #[serde(default)]
     pub(super) bounced: bool,
+    /// Place of the manned gun it was launched at, which is in no list of cars.
+    #[serde(default)]
+    pub(crate) gun_at: Option<Vec3>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]

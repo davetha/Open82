@@ -3232,11 +3232,8 @@ impl SimSession {
         self.reset_boarding_controls();
         // The manager reuses the PEDO and its +0x398 targeting object.
         // Revalidate from the new position before starting a fresh lock.
-        let targeted_vehicle_id = self.target_lock.targeted_vehicle_id.filter(|&id| {
-            self.vehicles
-                .iter()
-                .any(|v| v.id == id && self.player_target_valid(v))
-        });
+        let targeted_vehicle_id = (self.target_lock.targeted_vehicle_id)
+            .filter(|&id| (self.target_body(id)).is_some_and(|v| self.player_target_valid(v)));
         self.target_lock = TargetLockState {
             targeted_vehicle_id,
             ..Default::default()
@@ -4897,6 +4894,11 @@ impl SimSession {
                 || (v.target_age <= 3. && self.player_target_valid(v));
             self.vehicles[i].target_age = if recent { 0. } else { v.target_age + dt };
         }
+        let current = self.target_lock.targeted_vehicle_id;
+        for gun in (self.mission_runtime.iter_mut()).flat_map(MissionRuntime::bunkers_mut) {
+            let recent = Some(gun.id) == current;
+            gun.target_age = if recent { 0. } else { gun.target_age + dt };
+        }
         if cmd.cycle_target_enemy {
             let found = self.cycle_target(Some(false));
             self.events.push(SimEvent::TargetKey { found });
@@ -4912,8 +4914,8 @@ impl SimSession {
         let player_tgt_clone = self
             .target_lock
             .targeted_vehicle_id
-            .and_then(|tid| self.vehicles.iter().find(|v| v.id == tid && v.is_active()))
-            .cloned();
+            .and_then(|tid| self.aimed_at(tid))
+            .filter(VehicleState::is_active);
         let mut vehicles_snapshot: Vec<VehicleState> = self.vehicles.clone();
         // Keep stable vehicle indices, but exclude hidden drivers from
         // AI enemy searches and generic arena goal selection.
@@ -5201,6 +5203,7 @@ impl SimSession {
         if let Some(pidx) = self.player_vehicle_index() {
             // 0x100602ee..0x100604ff sets independent trigger latches.
             // A primary and a direct request for the same slot coalesce.
+            let target = (self.target_lock.targeted_vehicle_id).and_then(|id| self.aimed_at(id));
             let slots = &mut self.vehicle_weapons[pidx];
             let mut triggers = cmd.fire_hardpoints & 0x3f;
             if let Some(index) = cmd.fire_hardpoint.filter(|&i| i < 6) {
@@ -5215,10 +5218,6 @@ impl SimSession {
                     weapons::linked_weapon_mask(slots, self.selected_weapon, self.weapons_grouped);
             }
             if triggers != 0 {
-                let target = self
-                    .target_lock
-                    .targeted_vehicle_id
-                    .and_then(|tid| self.vehicles.iter().find(|v| v.id == tid));
                 for (i, slot) in slots.iter_mut().take(6).enumerate() {
                     if triggers & (1 << i) == 0 {
                         continue;
@@ -5227,7 +5226,7 @@ impl SimSession {
                     self.emitters.fire(
                         slot,
                         &self.vehicles[pidx],
-                        target,
+                        target.as_ref(),
                         locked,
                         &self.world,
                         &mut self.next_id,
@@ -7110,9 +7109,10 @@ impl SimSession {
 
     /// F3 explicitly requests an immediate search if the old pointer is invalid.
     pub fn ensure_enemy_target(&mut self) -> bool {
-        if !self.vehicles.iter().any(|v| {
-            Some(v.id) == self.target_lock.targeted_vehicle_id && self.player_target_valid(v)
-        }) {
+        if !(self.target_lock.targeted_vehicle_id)
+            .and_then(|id| self.target_body(id))
+            .is_some_and(|v| self.player_target_valid(v))
+        {
             self.target_lock = TargetLockState::default();
             self.cycle_target(Some(false));
         }
@@ -7124,15 +7124,12 @@ impl SimSession {
     fn auto_target(&mut self, dt: f32, target_view: bool) {
         self.target_view_expired = false;
         if let Some(id) = self.target_lock.targeted_vehicle_id {
-            self.target_idle = if self
-                .vehicles
-                .iter()
-                .any(|v| v.id == id && v.team == self.player_team())
-            {
-                -30.
-            } else {
-                0.
-            };
+            self.target_idle =
+                if (self.target_body(id)).is_some_and(|v| v.team == self.player_team()) {
+                    -30.
+                } else {
+                    0.
+                };
             return;
         }
         self.target_idle += dt;
@@ -7155,12 +7152,10 @@ impl SimSession {
             return;
         }
         let team = self.player_team();
-        let hunted = self.next_target(Some(false), false).is_some()
+        let hunted = self.next_target(Some(false)).is_some()
             || self.target_lock.targeted_vehicle_id.is_some_and(|id| {
-                self.vehicles.iter().any(|v| {
-                    v.id == id
-                        && self.player_target_valid(v)
-                        && (team == 0 || v.team != 0 && v.team != team)
+                self.target_body(id).is_some_and(|v| {
+                    self.player_target_valid(v) && (team == 0 || v.team != 0 && v.team != team)
                 })
             });
         let kinds: &[&[&str]] = if hunted {
@@ -7205,13 +7200,28 @@ impl SimSession {
             .unwrap_or(1)
     }
 
-    fn next_target(&self, friendly_only: Option<bool>, love: bool) -> Option<u32> {
-        let targets = self.vehicles.iter().chain(
-            self.mission_runtime
-                .iter()
-                .filter(|_| love)
-                .flat_map(MissionRuntime::targetable_bunkers),
-        );
+    /// A car, or a mission's manned gun: both can be targeted.
+    pub fn target_body(&self, id: u32) -> Option<&VehicleState> {
+        (self.vehicles.iter())
+            .find(|v| v.id == id)
+            .or_else(|| self.mission_runtime.as_ref()?.bunker_shooter(id))
+    }
+
+    /// The body to aim at. A gun is aimed at where it turns (0x10092bb3), not at its foot.
+    fn aimed_at(&self, id: u32) -> Option<VehicleState> {
+        let mut body = self.target_body(id)?.clone();
+        if let Some(pivot) = (self.mission_runtime.as_ref()).and_then(|rt| rt.gun_pivot(id)) {
+            body.position = pivot;
+        }
+        Some(body)
+    }
+
+    fn next_target(&self, friendly_only: Option<bool>) -> Option<u32> {
+        // 0x100b6f30: every search goes through manned guns too.
+        let targets = self
+            .vehicles
+            .iter()
+            .chain((self.mission_runtime.iter()).flat_map(MissionRuntime::targetable_bunkers));
         let team = self.player_team();
         // Solo FFA uses team zero for all drivers, including opponents.
         let free_for_all = self.match_team_count <= 1
@@ -7254,12 +7264,12 @@ impl SimSession {
     }
 
     fn cycle_target(&mut self, friendly_only: Option<bool>) -> bool {
-        if let Some(id) = self.next_target(friendly_only, false)
-            && let Some(i) = self.vehicles.iter().position(|v| v.id == id)
-        {
-            self.vehicles[i].target_age = 0.;
+        if let Some(id) = self.next_target(friendly_only) {
+            if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == id) {
+                v.target_age = 0.;
+            }
             self.target_lock = TargetLockState {
-                targeted_vehicle_id: Some(self.vehicles[i].id),
+                targeted_vehicle_id: Some(id),
                 ..Default::default()
             };
             return true;
@@ -7272,11 +7282,8 @@ impl SimSession {
 
     fn update_target_lock(&mut self, dt: f32) {
         let Some(pidx) = self.player_vehicle_index() else {
-            let id = self.target_lock.targeted_vehicle_id.filter(|&id| {
-                self.vehicles
-                    .iter()
-                    .any(|v| v.id == id && self.player_target_valid(v))
-            });
+            let id = (self.target_lock.targeted_vehicle_id)
+                .filter(|&id| (self.target_body(id)).is_some_and(|v| self.player_target_valid(v)));
             self.target_lock = TargetLockState {
                 targeted_vehicle_id: id,
                 ..Default::default()
@@ -7287,11 +7294,10 @@ impl SimSession {
         let pv = &self.vehicles[pidx];
         // 0x100b6883..0x100b68c3 releases the target only on failed
         // actor validation. A failed seeker test just zeroes progress.
-        let Some(tgt) = self.target_lock.targeted_vehicle_id.and_then(|tid| {
-            self.vehicles
-                .iter()
-                .find(|v| v.id == tid && WeaponSlot::valid_target(pv, v))
-        }) else {
+        let Some(tgt) = (self.target_lock.targeted_vehicle_id)
+            .and_then(|tid| self.aimed_at(tid))
+            .filter(|v| WeaponSlot::valid_target(pv, v))
+        else {
             self.target_lock = TargetLockState::default();
             self.lock_seeker = None;
             return;
@@ -7306,9 +7312,9 @@ impl SimSession {
             self.target_lock.lock_progress = 0.0;
         }
         self.lock_seeker = seeker;
-        let shield_blocked = selected.is_some_and(|w| w.shielded(tgt));
+        let shield_blocked = selected.is_some_and(|w| w.shielded(&tgt));
 
-        if selected.is_some_and(|w| w.can_lock(pv, tgt)) {
+        if selected.is_some_and(|w| w.can_lock(pv, &tgt)) {
             self.target_lock.lock_progress = (self.target_lock.lock_progress + dt * 0.5).min(1.0);
             self.target_lock.locked = self.target_lock.lock_progress >= 1.0;
             self.target_lock.shielded = self.target_lock.locked && shield_blocked;
@@ -7537,7 +7543,7 @@ impl SimSession {
         let (target_name, target_distance) = self
             .target_lock
             .targeted_vehicle_id
-            .and_then(|tid| self.vehicles.iter().find(|v| v.id == tid))
+            .and_then(|tid| self.target_body(tid))
             .map(|t| {
                 (
                     Some(t.driver_name.clone()),
@@ -7583,7 +7589,8 @@ impl SimSession {
         let (target_max_armor, target_max_internal, target_radius_m, target_shielded) = self
             .target_lock
             .targeted_vehicle_id
-            .and_then(|tid| self.vehicles.iter().find(|v| v.id == tid && !v.destroyed))
+            .and_then(|tid| self.target_body(tid))
+            .filter(|v| !v.destroyed)
             .map(|tgt| {
                 (
                     tgt.spec.max_armor,

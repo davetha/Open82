@@ -1180,6 +1180,8 @@ pub struct HudState {
     pub is_scripted_mission: bool,
     /// A scripted scene is playing: only messages stay on screen (0x10141e07).
     pub scene: bool,
+    /// Lost Features: the numbers of both life bars and the target's name.
+    pub lost_features: bool,
 }
 
 pub struct DrivingHudPlugin;
@@ -1200,6 +1202,7 @@ impl Plugin for DrivingHudPlugin {
                 PostUpdate,
                 (
                     update_driving_hud_panels_and_bars,
+                    sync_lost_hud_texts_system,
                     update_driving_hud_images_and_radar,
                     sync_retail_bitmap_hud_system
                         .after(update_driving_hud_panels_and_bars)
@@ -1579,6 +1582,58 @@ enum HudTextRole {
     WeaponAmmoCount(usize),
     SpecialLabel(usize),
     SpecialAmmoCount(usize),
+}
+
+/// Texts the original prepares each frame but never shows: the life bars' points behind a switch
+/// nothing sets (0x10142933), and the target's name in green (0x10154140).
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum LostHudText {
+    OwnPoints,
+    TargetPoints,
+    TargetName,
+}
+
+fn lost_hud_text(role: LostHudText, size: f32, color: Color) -> impl Bundle {
+    (
+        role,
+        Text::new(""),
+        TextLayout::no_wrap(),
+        TextFont {
+            font_size: FontSize::Px(size),
+            ..default()
+        },
+        TextColor(color),
+        TextShadow {
+            offset: Vec2::splat(1.0),
+            color: Color::srgba(0.0, 0.0, 0.0, 0.9),
+        },
+    )
+}
+
+fn sync_lost_hud_texts_system(
+    state: Option<Res<HudState>>,
+    mut texts: Query<(&LostHudText, &mut Text)>,
+) {
+    let Some(state) = state else { return };
+    let snap = &state.snapshot;
+    let points = |internal: f32, armor: f32| format!("Internal:{internal:.0} Armor:{armor:.0}");
+    for (role, mut text) in &mut texts {
+        let new = match role {
+            _ if !state.lost_features => String::new(),
+            LostHudText::OwnPoints => points(
+                snap.internal_frac * snap.max_internal,
+                snap.armor_frac * snap.max_armor,
+            ),
+            LostHudText::TargetPoints => points(
+                state.target_internal_frac * snap.target_max_internal,
+                state.target_armor_frac * snap.target_max_armor,
+            ),
+            // Online the red name over the car is there already.
+            LostHudText::TargetName if !state.is_scripted_mission => String::new(),
+            LostHudText::TargetName => snap.target_name.clone().unwrap_or_default(),
+        };
+        set_text(&mut text, &sanitize_hud_ascii(&new));
+    }
 }
 
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
@@ -2841,6 +2896,29 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         ))
         .id();
 
+    let green = Color::srgb(0.0, 1.0, 0.0);
+    commands.spawn((
+        ChildOf(overhead),
+        lost_hud_text(LostHudText::TargetName, 13.0, green),
+        // Above the box, which stays where it is.
+        Node {
+            position_type: PositionType::Absolute,
+            bottom: Val::Percent(100.0),
+            margin: UiRect::bottom(Val::Px(3.0)),
+            ..default()
+        },
+    ));
+    commands.spawn((
+        ChildOf(overhead),
+        lost_hud_text(LostHudText::TargetPoints, 10.0, Color::WHITE),
+        // Above the box, which stays where it is.
+        Node {
+            position_type: PositionType::Absolute,
+            bottom: Val::Percent(100.0),
+            margin: UiRect::bottom(Val::Px(20.0)),
+            ..default()
+        },
+    ));
     let oh_row = commands
         .spawn((
             ChildOf(overhead),
@@ -3419,6 +3497,23 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         },
     ));
     commands.spawn((ChildOf(cond_frame), condition_lost()));
+    let own_points = commands
+        .spawn((
+            ChildOf(cond_frame),
+            Node {
+                position_type: PositionType::Absolute,
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+        ))
+        .id();
+    commands.spawn((
+        ChildOf(own_points),
+        lost_hud_text(LostHudText::OwnPoints, 14.0, Color::WHITE),
+    ));
 
     let scoreboard_panel = commands
         .spawn((
@@ -6086,6 +6181,7 @@ mod tests {
             mission_beacon_dist_m: None,
             mission_notification: None,
             scene: false,
+            lost_features: false,
             is_scripted_mission: false,
         });
 
@@ -6228,6 +6324,7 @@ mod tests {
             mission_beacon_dist_m: None,
             mission_notification: None,
             scene: false,
+            lost_features: false,
             is_scripted_mission: false,
         });
         app.update();
@@ -6405,6 +6502,7 @@ mod tests {
             mission_beacon_dist_m: None,
             mission_notification: None,
             scene: false,
+            lost_features: false,
             is_scripted_mission: false,
         });
 
@@ -6483,6 +6581,7 @@ mod tests {
             mission_beacon_dist_m: Some(214.6),
             mission_notification: Some("Proceed to Checkpoint 1 — stay alert".to_string()),
             scene: false,
+            lost_features: false,
             is_scripted_mission: true,
         });
         app.update();
@@ -6564,6 +6663,7 @@ mod tests {
             mission_beacon_dist_m: None,
             mission_notification: None,
             scene: false,
+            lost_features: false,
             is_scripted_mission: true,
         });
         app.insert_resource(HudDisplayOptions {
@@ -6732,6 +6832,7 @@ mod tests {
             mission_beacon_dist_m: None,
             mission_notification: None,
             scene: false,
+            lost_features: false,
             is_scripted_mission: true,
         });
         app.update();
@@ -6879,6 +6980,7 @@ mod tests {
             mission_beacon_dist_m: None,
             mission_notification: None,
             scene: false,
+            lost_features: false,
             is_scripted_mission: false,
         });
         app.update();
@@ -7030,6 +7132,7 @@ mod tests {
             mission_beacon_dist_m: None,
             mission_notification: None,
             scene: false,
+            lost_features: false,
             is_scripted_mission: false,
         });
         app.update();
@@ -7172,6 +7275,7 @@ mod tests {
             mission_beacon_dist_m: None,
             mission_notification: None,
             scene: false,
+            lost_features: false,
             is_scripted_mission: false,
         });
         app.update();
@@ -7245,6 +7349,7 @@ mod tests {
             mission_beacon_dist_m: None,
             mission_notification: None,
             scene: false,
+            lost_features: false,
             is_scripted_mission: false,
         });
         app.update();
@@ -7415,6 +7520,7 @@ mod tests {
             mission_beacon_dist_m: None,
             mission_notification: None,
             scene: false,
+            lost_features: false,
             is_scripted_mission: false,
         });
         app.update();
@@ -7641,6 +7747,7 @@ mod tests {
             mission_beacon_dist_m: None,
             mission_notification: None,
             scene: false,
+            lost_features: false,
             is_scripted_mission: false,
         });
 

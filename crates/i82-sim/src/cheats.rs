@@ -91,7 +91,7 @@ impl SimSession {
             "LOVE" => {
                 // 0x100f4c24 reselects *before* each KISS, with no delay.
                 let mut count = 0;
-                while let Some(id) = self.next_target(Some(false), true) {
+                while let Some(id) = self.next_target(Some(false)) {
                     if !self.cheat_destroy(id, None, true) {
                         break;
                     }

@@ -2167,18 +2167,22 @@ impl Emitters {
                     _ => aim_dir * max_speed + shooter.velocity,
                 };
                 let life = FlightState::lifetime(slot.max_range, max_speed);
-                let homing_target = target
+                let homing_target = target.filter(|t| {
+                    // 0x100b6a30 passes the acquisition flags to +98/+9c.
+                    // The AI validator can admit a stopped target, but launch
+                    // still needs ignition unless a MaGMA field overrides it.
+                    locked
+                        && slot.class.requires_lock()
+                        && t.is_active()
+                        && (t.threats.magma_beacon_timer > 0.
+                            || (t.engine_running && !slot.shielded(t)))
+                });
+                let gun_at = homing_target
                     .filter(|t| {
-                        // 0x100b6a30 passes the acquisition flags to +98/+9c.
-                        // The AI validator can admit a stopped target, but launch
-                        // still needs ignition unless a MaGMA field overrides it.
-                        locked
-                            && slot.class.requires_lock()
-                            && t.is_active()
-                            && (t.threats.magma_beacon_timer > 0.
-                                || (t.engine_running && !slot.shielded(t)))
+                        t.spec.locomotion == crate::vehicle::ChassisLocomotion::TurretBunker
                     })
-                    .map(|t| t.id);
+                    .map(|t| t.position);
+                let homing_target = homing_target.map(|t| t.id);
                 // The launch transform uses local +X. VehicleState::right is -X.
                 let local_x = if slot.turreted {
                     let (sin, cos) = slot.turret_yaw.sin_cos();
@@ -2188,7 +2192,7 @@ impl Emitters {
                 } else {
                     Vec3::X
                 };
-                let flight = if slot.class == WeaponClass::AcidThrower {
+                let mut flight = if slot.class == WeaponClass::AcidThrower {
                     FlightState::acid(aim_dir * max_speed)
                 } else if slot.id.eq_ignore_ascii_case("Heavy_Machine_Gun")
                     || slot.id.eq_ignore_ascii_case("Turreted_Heavy_Machine_Gun")
@@ -2204,6 +2208,7 @@ impl Emitters {
                         world,
                     )
                 };
+                flight.gun_at = gun_at;
                 projectiles.push(Projectile {
                     id,
                     owner_vehicle_id: shooter.id,
@@ -2482,6 +2487,7 @@ fn advance_projectile(
 #[derive(Clone, Copy, PartialEq)]
 enum Field {
     Vehicle(u32),
+    Gun(u32),
     Magnet(u32, u64),
     Decoy(u64),
 }
@@ -2521,7 +2527,9 @@ pub(crate) fn guide_missile(
                 .map(|(_, p)| (Field::Magnet(v.id, id), p))
         })
     } else {
-        target.map(|v| (Field::Vehicle(v.id), v.position))
+        target
+            .map(|v| (Field::Vehicle(v.id), v.position))
+            .or_else(|| Some((Field::Gun(shot.target_vehicle_id?), shot.flight.gun_at?)))
     };
     let mut magnets = Vec::new();
     for v in vehicles
@@ -2597,6 +2605,7 @@ pub(crate) fn guide_missile(
                 shot.flight.beacon = Some(id);
                 shot.target_vehicle_id = Some(host);
             }
+            Field::Gun(id) => shot.target_vehicle_id = Some(id),
             Field::Vehicle(id) => {
                 let v = vehicles.iter().find(|v| v.id == id)?;
                 let blocked = if flare {

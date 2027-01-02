@@ -679,6 +679,7 @@ mod native {
                     target_armor_frac: 1.0,
                     mission_beacon_dist_m: beacon_dist,
                     scene: false,
+                    lost_features: false,
                     mission_notification,
                     is_scripted_mission: active_sim.session.mission_runtime.is_some()
                         && active_sim.session.mode_runtime.mode != GameMode::Race,

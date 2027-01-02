@@ -376,7 +376,7 @@ pub fn spawn_arena(
         };
         commands.insert_resource(crate::ArenaSkyEnvironmentMap { env_map });
         if let Some(color) = tint {
-            fog.color = color;
+            fog.color = color.with_alpha(fog.color.alpha());
             surface_fog = tint;
         }
         cfg.raytraced_bake.then(|| {
@@ -1159,7 +1159,7 @@ mod tests {
                 world
                     .resource::<crate::sky::UndergroundLightingConfig>()
                     .surface_fog_color,
-                fog.color
+                fog.color.with_alpha(1.0)
             );
             let original = build_distance_fog(&msa, &I82RenderConfig::default());
             assert_ne!(original.color.to_linear(), fog.color.to_linear());
@@ -1237,8 +1237,12 @@ mod tests {
                 lighting.underground_fog_color.to_linear(),
                 Color::BLACK.to_linear()
             );
-            assert_eq!(lighting.surface_fog_color, fog.color);
-            assert_eq!(original.surface_fog_color == fog.color, level == "m09");
+            // Both levels ask for half the fog above ground and none below.
+            assert_eq!(lighting.fog_strength, (0.5, 0.0));
+            assert_eq!(fog.color.alpha(), 0.5);
+            let color = fog.color.with_alpha(1.0);
+            assert_eq!(lighting.surface_fog_color, color);
+            assert_eq!(original.surface_fog_color == color, level == "m09");
         }
     }
 

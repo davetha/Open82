@@ -3927,6 +3927,7 @@ pub fn setup_initial_scene(
             mission_beacon_dist_m: beacon_dist,
             mission_notification,
             scene: false,
+            lost_features: false,
             is_scripted_mission: active_sim.session.mission_runtime.is_some()
                 && active_sim.session.mode_runtime.mode != GameMode::Race,
         });
@@ -4347,9 +4348,10 @@ fn cinematic_view(
         1 => (Vec3::new(rear.x + 1., 0.6, rear.z + 1.), Vec3::NEG_Z),
         2 => (Vec3::new(0., 0.34, front.z - 0.2), Vec3::Z),
         _ => {
-            // A touch behind the car, so that "up" on the screen is the way it faces.
-            let eye = pos + Vec3::Y * 20. - (rot * Vec3::Z).with_y(0.) * 0.2;
-            return (eye, pos);
+            // 0x100c5271. North stays up on the screen, whichever way the car faces.
+            let pivot = pos + rot * spec.bbox_center;
+            let height = (20. * spec.view_radius).min(50.);
+            return (pivot + Vec3::new(0., height, -0.2), pivot);
         }
     };
     let eye = pos + rot * at;
@@ -4407,9 +4409,16 @@ fn chase_camera_pose_from_sim(sim_res: &ActiveSim, clear: &mut f32) -> (Vec3, Ve
         if mode == CameraMode::Cinematic {
             let (eye, target) = cinematic_view(&v.spec, pos, rot, sim_res.cinematic_view);
             if sim_res.cinematic_view < 3 {
-                return (eye, target);
+                // A wreck has sunk, which would put the eye under the ground.
+                let ground = (v.destroyed).then(|| sim.world.sample_ground(pos + Vec3::Y).height);
+                let up = ground.map_or(0., |y| (y + 0.4 - eye.y).max(0.));
+                return (eye + Vec3::Y * up, target + Vec3::Y * up);
             }
-            return (clamp_camera_against_world(&sim.world, pos, eye), target);
+            // 0x100c6e99: 15 m over a roof, however high it is.
+            let high = target + Vec3::Y * 300.;
+            let roof = (sim.world.camera_ray_fraction(high, target)).map(|f| high.y - 300. * f);
+            let up = roof.map_or(eye.y, |y| eye.y.max(y + 15.));
+            return (eye.with_y(up), target);
         }
         let (raw_pos, target) = match mode {
             CameraMode::Hood => (
@@ -4429,7 +4438,8 @@ fn chase_camera_pose_from_sim(sim_res: &ActiveSim, clear: &mut f32) -> (Vec3, Ve
                 let other = sim
                     .target_lock
                     .targeted_vehicle_id
-                    .and_then(|tid| sim.vehicles.iter().find(|o| o.id == tid && !o.destroyed));
+                    .and_then(|tid| sim.target_body(tid))
+                    .filter(|o| !o.destroyed);
                 if let Some(o) = other {
                     let (opos, orot) =
                         sim_res.interpolated_vehicle_pose(o.id, o.position, o.rotation);
@@ -4508,7 +4518,8 @@ pub fn chase_camera_pose(sim: &SimSession, mode: CameraMode) -> (Vec3, Vec3) {
                 let tgt_pos = sim
                     .target_lock
                     .targeted_vehicle_id
-                    .and_then(|tid| sim.vehicles.iter().find(|o| o.id == tid && !o.destroyed))
+                    .and_then(|tid| sim.target_body(tid))
+                    .filter(|o| !o.destroyed)
                     .map(|o| o.position);
                 if let Some(tp) = tgt_pos {
                     let to_t = (tp - v.position).normalize_or(fwd);
@@ -7388,6 +7399,7 @@ pub fn step_simulation_system(
         hud.visible = !hud.scene;
         hud.show_scoreboard = sim_res.show_scoreboard;
         hud.show_wireframe_map = sim_res.show_wireframe_map;
+        hud.lost_features = audio_bank.as_deref().is_some_and(|b| b.lost_features_audio);
         hud.mp_status = sim_res.mp_status.clone();
         hud.mission_beacon_dist_m = beacon_dist;
         hud.mission_notification = mission_notification;
@@ -7400,6 +7412,7 @@ pub fn step_simulation_system(
             fog_1999: render_cfg.authentic_1999_fog,
             muted,
             scene: sim_res.scene.playing(),
+            lost_features: false,
             visible: !sim_res.scene.playing(),
             show_scoreboard: sim_res.show_scoreboard,
             show_wireframe_map: sim_res.show_wireframe_map,
@@ -9105,7 +9118,8 @@ pub fn sync_cockpit_lamps_system(
     let arrow_target: Option<Vec3> = sim
         .target_lock
         .targeted_vehicle_id
-        .and_then(|tid| sim.vehicles.iter().find(|v| v.id == tid && !v.destroyed))
+        .and_then(|tid| sim.target_body(tid))
+        .filter(|v| !v.destroyed)
         .map(|v| v.position)
         .or_else(|| sim.active_mission_beacon())
         .or_else(|| {
@@ -11021,7 +11035,7 @@ pub fn sync_world_name_labels_system(
         return;
     };
     let sim = &sim_res.session;
-    let show_names = sim.mission_runtime.is_none();
+    let show_names = sim.mission_runtime.is_none() && sim_res.free_eye.is_none();
     if !show_names {
         return;
     }
@@ -11872,8 +11886,10 @@ pub fn step_vfx_and_extras_system(
     }
 
     if let (Some(hud), Ok((camera, cam_gtf))) = (hud_state.as_deref_mut(), cam_q.single()) {
+        // Neither a scripted scene nor the free eye shows a target.
+        let watched = sim_res.scene.playing() || sim_res.free_eye.is_some();
         if let Some(tid) = sim.target_lock.targeted_vehicle_id
-            && let Some(tgt) = sim.vehicles.iter().find(|v| v.id == tid && !v.destroyed)
+            && let Some(tgt) = sim.target_body(tid).filter(|v| !v.destroyed && !watched)
         {
             hud.target_internal_frac =
                 (tgt.internal / tgt.spec.max_internal.max(1.0)).clamp(0.0, 1.0);
@@ -12665,7 +12681,9 @@ pub fn sync_sky_to_camera(
                 sun.illuminance = base_sun + lightning_boost * 18_000.0 * (1.0 - t);
             }
             if let Some(mut fog) = fog_opt {
-                fog.color = lerp_color(cfg.surface_fog_color, cfg.underground_fog_color, t);
+                let (above, below) = cfg.fog_strength;
+                fog.color = lerp_color(cfg.surface_fog_color, cfg.underground_fog_color, t)
+                    .with_alpha(above + (below - above) * t);
                 let start = cfg.surface_fog_range.0
                     + (cfg.underground_fog_range.0 - cfg.surface_fog_range.0) * t;
                 let end = cfg.surface_fog_range.1
@@ -13069,6 +13087,7 @@ pub fn process_pending_reload(
                 mission_beacon_dist_m: beacon_dist,
                 mission_notification,
                 scene: false,
+                lost_features: false,
                 is_scripted_mission: new_sim.session.mission_runtime.is_some()
                     && new_sim.session.mode_runtime.mode != GameMode::Race,
             });
@@ -13537,8 +13556,8 @@ fn rear_view_viewport(size: UVec2) -> Option<Viewport> {
 }
 
 /// In Interior (F1) 3D cockpit view, cvpitdef.sbx places the live 3D `G_Radar`
-/// on the upper-left and `G_weapons` in the upper-center visor; shift the mirror
-/// into the empty right-hand overhead bay so all three remain unobstructed.
+/// on the upper-left, `G_weapons` in the upper-center visor and the warning lamps in the bar
+/// to the right of it; the mirror goes into the corner below that bar.
 fn rear_view_viewport_for_mode(size: UVec2, cam_mode: CameraMode) -> Option<Viewport> {
     if cam_mode != CameraMode::Interior || size.x < 480 {
         return rear_view_viewport(size);
@@ -13549,9 +13568,10 @@ fn rear_view_viewport_for_mode(size: UVec2, cam_mode: CameraMode) -> Option<View
     }
     let width = height * 4;
     let margin = (size.x / 40).max(8);
-    let x = ((size.x * 61) / 100).min(size.x.saturating_sub(width + margin));
+    // The visor keeps its size against the height of the picture.
+    let x = (size.x / 2 + size.y / 4).min(size.x.saturating_sub(width + margin));
     Some(Viewport {
-        physical_position: UVec2::new(x, (size.y / 40).max(4)),
+        physical_position: UVec2::new(x, size.y * 29 / 200),
         physical_size: UVec2::new(width, height),
         ..default()
     })
@@ -18323,7 +18343,8 @@ mod tests {
         for (w, h) in [(1280, 720), (1920, 1080), (3440, 1440)] {
             let vp = rear_view_viewport_for_mode(UVec2::new(w, h), CameraMode::Interior).unwrap();
             assert_eq!(vp.physical_size.x, 4 * vp.physical_size.y);
-            assert!(vp.physical_position.x >= (w * 60) / 100);
+            assert!(vp.physical_position.x >= w / 2 + h * 24 / 100);
+            assert!(vp.physical_position.y > h * 14 / 100);
             assert!(vp.physical_position.x + vp.physical_size.x < w);
             assert!(vp.physical_position.y + vp.physical_size.y < h);
         }

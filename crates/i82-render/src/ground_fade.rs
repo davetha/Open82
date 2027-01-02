@@ -50,6 +50,8 @@ impl FadingGround {
         // Bright haze thickens slowly and needs the whole draw distance to close.
         let end = if cfg.realism.aerial_haze && bright {
             fog_end.max(clip) * cfg.realism.reach()
+        } else if world.fog.intensity < 1.0 {
+            clip
         } else {
             // Past full fog it is a flat slab in front of the painted sky.
             clip.min(fog_end)

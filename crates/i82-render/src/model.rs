@@ -513,13 +513,14 @@ pub fn composite_cockpit_radar_panel(
 
 pub fn update_cockpit_gauge_mesh(mesh: &mut Mesh, x_left: f32, x_right: f32, frac: f32) {
     let f = frac.clamp(0.0, 1.0);
-    let mid_x = 0.5 * (x_left + x_right);
-    let target_x = x_left + (x_right - x_left) * f;
+    // Never quite closed: the moving edge is told from the fixed one by its place.
+    let target_x = x_left + (x_right - x_left) * f.max(0.002);
+    let still = (x_left - x_right).abs() * 0.001;
     let moving_indices: Vec<usize> = match mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
         Some(bevy::mesh::VertexAttributeValues::Float32x3(pos)) => pos
             .iter()
             .enumerate()
-            .filter_map(|(i, p)| if p[0] < mid_x { Some(i) } else { None })
+            .filter_map(|(i, p)| ((p[0] - x_left).abs() > still).then_some(i))
             .collect(),
         _ => return,
     };
@@ -5892,7 +5893,10 @@ mod tests {
             vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
         );
 
-        update_cockpit_gauge_mesh(&mut mesh, 0.372, -0.372, 0.5);
+        // Down to nothing first: the edge has to come back from there.
+        for frac in [0.1, 0.0, 0.5] {
+            update_cockpit_gauge_mesh(&mut mesh, 0.372, -0.372, frac);
+        }
         let Some(bevy::mesh::VertexAttributeValues::Float32x3(pos)) =
             mesh.attribute(Mesh::ATTRIBUTE_POSITION)
         else {

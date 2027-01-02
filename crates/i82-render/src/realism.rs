@@ -822,11 +822,14 @@ impl AerialHaze {
             fog.falloff = FogFalloff::ExponentialSquared {
                 density: density / end.max(50.0),
             };
+            // Our own haze has to hide the end of the ground, whatever the level's strength.
+            fog.color.set_alpha(1.0);
         } else if self.daylit
             && let FogFalloff::Linear { end, .. } = fog.falloff
         {
             let density = HAZE_DENSITY + (TUNNEL_DENSITY - HAZE_DENSITY) * underground;
             fog.falloff = Self::falloff(end, density);
+            fog.color.set_alpha(1.0);
         }
         let c = self.fog_sun * (1.0 - underground);
         fog.directional_light_color = LinearRgba::new(c.x, c.y, c.z, 1.0).into();

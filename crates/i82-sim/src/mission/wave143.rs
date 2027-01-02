@@ -248,6 +248,8 @@ fn wave143_bunkers() {
             .unwrap()
             .is_dead()
     );
+    // LOVE passes over the present target, which by now is this gun.
+    sim.target_lock = Default::default();
     sim.apply_cheat_code("LOVE");
     assert!(
         sim.mission_runtime

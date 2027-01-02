@@ -10,13 +10,26 @@ use super::common::{
 
 const FORMAT: &str = "msa";
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FogConfig {
     pub min: f32,
     pub max: f32,
     pub intensity: f32,
     pub color_rgba: [u8; 4],
     pub altitude: f32,
+}
+
+impl Default for FogConfig {
+    fn default() -> Self {
+        // A level that does not name a strength gets the whole fog.
+        Self {
+            min: 0.0,
+            max: 0.0,
+            intensity: 1.0,
+            color_rgba: [0; 4],
+            altitude: 0.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -191,8 +204,14 @@ impl ObjectPlacement {
                 if file.is_empty() {
                     return None;
                 }
-                let min_interval = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
-                let max_interval = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+                let min_interval = parts
+                    .next()
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(0.0);
+                let max_interval = parts
+                    .next()
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(0.0);
                 let radius = parts
                     .next()
                     .and_then(|s| s.parse::<f32>().ok())

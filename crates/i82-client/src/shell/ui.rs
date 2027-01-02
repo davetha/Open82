@@ -215,7 +215,7 @@ pub enum ShellAction {
     FocusField(TextFieldId),
     ToggleDropdown(DropdownId),
     CloseDropdown,
-    DropdownPage(i32),
+    DropdownPage(usize),
     SelectDropdownOption(DropdownId, usize),
     MpRefreshRooms,
     MpRoomPageDelta(i32),
@@ -1445,7 +1445,7 @@ pub fn rebuild_shell_ui_system(
     render_bottom_hardware_keys(&mut commands, content_entity, shell, &net, &chrome);
 
     if let Some(dd) = shell.open_dropdown {
-        render_dropdown_overlay(&mut commands, content_entity, dd, shell, &catalog, false);
+        render_dropdown_overlay(&mut commands, content_entity, dd, shell, &catalog, None);
     }
 }
 
@@ -4100,12 +4100,12 @@ fn render_garage_screen(
         ));
         for (lbl, val, slot) in [
             (
-                "ENGINE",
+                "ENGINE (max speed)",
                 tier_lbl(&catalog.garage.engine_tiers, shell.garage.engine),
                 0u8,
             ),
             (
-                "TRANS",
+                "TRANS (acceleration)",
                 tier_lbl(
                     &catalog.garage.transmission_tiers,
                     shell.garage.transmission,
@@ -4113,12 +4113,12 @@ fn render_garage_screen(
                 1,
             ),
             (
-                "SUSP",
+                "SUSP (handling)",
                 tier_lbl(&catalog.garage.suspension_tiers, shell.garage.suspension),
                 2,
             ),
             (
-                "BRAKES",
+                "BRAKES (stopping)",
                 tier_lbl(&catalog.garage.brakes_tiers, shell.garage.brakes),
                 3,
             ),
@@ -4453,7 +4453,10 @@ fn render_garage_screen(
     // 5) Render ALL bays simultaneously on top of the blueprint at exact retail .def coordinates!
     // Cell size is retail 22px * 1.2 = 26.4px square.
     let cell_px = 22.0 * LDL_SCALE;
-    let selected_wp = all_weapons.get(shell.garage.selected_part_idx);
+    // The Internal tab has no part to pick, so none is described either.
+    let selected_wp = (shell.garage.part_filter != 3)
+        .then(|| all_weapons.get(shell.garage.selected_part_idx))
+        .flatten();
 
     for (bay_idx, sp) in spaces.iter().enumerate() {
         let bx = sp.x as f32 * LDL_SCALE;
@@ -6937,7 +6940,7 @@ fn render_mobile_shell(
         ));
     }
     if let Some(dd) = shell.open_dropdown {
-        render_dropdown_overlay(commands, parent, dd, shell, catalog, true);
+        render_dropdown_overlay(commands, parent, dd, shell, catalog, Some(vp));
     }
 }
 
@@ -8417,8 +8420,11 @@ fn render_dropdown_overlay(
     dd: DropdownId,
     shell: &ShellState,
     catalog: &ShellCatalogRes,
-    mobile: bool,
+    vp: Option<ViewportLayout>,
 ) {
+    let mobile = vp.is_some();
+    // A phone on its side has room for five rows.
+    let wide_phone = vp.is_some_and(|v| !v.portrait);
     let (title, options, selected_idx, two_cols): (String, Vec<String>, usize, bool) = match dd {
         DropdownId::IaArena | DropdownId::HostArena => {
             let arenas = shell.available_arenas(catalog);
@@ -8644,6 +8650,7 @@ fn render_dropdown_overlay(
         }
     };
 
+    let two_cols = if mobile { wide_phone } else { two_cols };
     let backdrop = commands
         .spawn((
             ChildOf(parent),
@@ -8670,10 +8677,10 @@ fn render_dropdown_overlay(
             BackgroundColor(Color::srgba(0.035, 0.065, 0.10, 0.99)),
             BorderColor::all(C_AMBER),
             Node {
-                width: Val::Px(if mobile {
-                    350.0
-                } else if two_cols {
+                width: Val::Px(if two_cols {
                     680.0
+                } else if mobile {
+                    350.0
                 } else {
                     400.0
                 }),
@@ -8829,8 +8836,8 @@ fn render_dropdown_overlay(
                 },
             ))
             .id();
-        for (lbl, delta) in [("< PREV PAGE", -1i32), ("NEXT PAGE >", 1i32)] {
-            if delta == 1 {
+        for (lbl, delta) in [("< PREV PAGE", total_pages - 1), ("NEXT PAGE >", 1)] {
+            if lbl.starts_with('N') {
                 commands.spawn((
                     ChildOf(foot),
                     Text::new(format!("Page {} of {total_pages}", page + 1)),
@@ -8844,7 +8851,7 @@ fn render_dropdown_overlay(
             commands.spawn((
                 ChildOf(foot),
                 ShellModalLayer,
-                ShellAction::DropdownPage(delta),
+                ShellAction::DropdownPage((page + delta) % total_pages),
                 BackgroundColor(Color::srgba(0.06, 0.12, 0.18, 0.95)),
                 BorderColor::all(C_CRT_BORDER),
                 Node {

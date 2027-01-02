@@ -1,5 +1,5 @@
 import bevy_pbr::render::forward_io::VertexOutput;
-import bevy_pbr::render::mesh_view_bindings::view;
+import bevy_pbr::render::mesh_view_bindings::{fog, view};
 
 struct PlanarWaterUniform {
     refl_view_proj: mat4x4<f32>,
@@ -51,7 +51,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
 
     let fog_start = water.fog_color_start.w;
     let fog_end = max(water.fog_end_refl_strength.x, fog_start + 1.0);
-    let fog_t = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0);
+    let fog_t = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0) * fog.base_color.a;
     rgb = mix(rgb, water.fog_color_start.rgb, fog_t);
 
     let alpha = select(

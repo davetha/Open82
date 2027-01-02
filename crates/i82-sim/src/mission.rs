@@ -742,6 +742,16 @@ impl MissionRuntime {
         self.artillery.values().map(|gun| &gun.shooter)
     }
 
+    pub(crate) fn bunkers_mut(&mut self) -> impl Iterator<Item = &mut VehicleState> {
+        self.artillery.values_mut().map(|gun| &mut gun.shooter)
+    }
+
+    pub(crate) fn gun_pivot(&self, owner: u32) -> Option<Vec3> {
+        (self.artillery.values())
+            .find(|gun| gun.owner_id() == owner)
+            .map(Artillery::pivot)
+    }
+
     pub(crate) fn bunker_name(&self, owner: u32) -> Option<&str> {
         self.artillery
             .iter()
