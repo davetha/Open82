@@ -74,6 +74,43 @@ pub(crate) enum PathIntent {
     Evade(i32),
 }
 
+/// Where `goto` joins a path: the nearest point, or the next one if the car is already past it
+/// (0x1001b870).
+fn path_entry(points: &[[f32; 3]], pos: Vec3) -> usize {
+    let flat = |i: usize| Vec3::from_array(points[i]).with_y(0.);
+    let pos = pos.with_y(0.);
+    let mut nearest = 0;
+    for i in 1..points.len() {
+        if pos.distance_squared(flat(i)) < pos.distance_squared(flat(nearest)) {
+            nearest = i;
+        }
+    }
+    let mut at = nearest;
+    loop {
+        let here = flat(at);
+        let next = (at + 1) % points.len();
+        let way = (flat(next) - here).normalize_or_zero();
+        if way.dot((pos - here).normalize_or_zero()) <= -0.1 {
+            return at;
+        }
+        at = next;
+        if at == nearest {
+            return at;
+        }
+    }
+}
+
+/// How a driver takes the points of a path.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum PathGait {
+    /// Point after point, round and round (0x1001a18b, 0x1001abcf), this near to each.
+    Round(f32),
+    /// Once, and close to every point (0x1001b667..0x1001b6c8).
+    Exact,
+    /// A person on foot.
+    Walk,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Route {
     Path {
@@ -81,6 +118,7 @@ pub(crate) enum Route {
         index: usize,
         speed: f32,
         intent: PathIntent,
+        gait: PathGait,
     },
     Formation {
         mesh: bool,
@@ -368,6 +406,8 @@ pub struct MissionRuntime {
     guarding: HashMap<String, i32>,
     /// Route ends already reported to the script, until the next order.
     arrivals_read: BTreeSet<String>,
+    /// Ends of paths nobody asked about yet.
+    path_ends: BTreeSet<String>,
     foot_shots: Vec<(u32, Vec3, Vec3)>,
     next_walker: i32,
     pub(crate) freeze_actors: bool,
@@ -503,6 +543,7 @@ impl MissionRuntime {
             models: HashMap::new(),
             guarding: HashMap::new(),
             arrivals_read: BTreeSet::new(),
+            path_ends: BTreeSet::new(),
             foot_shots: Vec::new(),
             next_walker: 0,
             freeze_actors: false,
@@ -818,6 +859,45 @@ impl MissionRuntime {
 
     pub(crate) fn firing_team(&self, event: usize) -> Option<i32> {
         self.hit_sources.get(&event).map(|source| source.team)
+    }
+
+    /// Moves every driver on a path to its next point once the current one is near enough.
+    fn follow_paths(&mut self, view: &MissionWorldView<'_>) {
+        for (actor, route) in std::mem::take(&mut self.routes) {
+            let mut route = route;
+            if let Route::Path {
+                path, index, gait, ..
+            } = &mut route
+                && let Some(ActorOrder::Goto(_)) = self.actor_orders.get(&actor)
+                && let Some(points) = self.script.paths.get(*path).map(|p| &p.points)
+                && let Some(&point) = points.get(*index)
+                && let Some(id) = self.object_id(&actor)
+                && let Some((pos, _)) = self.resolve_actor_pos(id, view)
+            {
+                let last = *index + 1 == points.len();
+                let near2 = match gait {
+                    PathGait::Round(reach) => *reach * *reach,
+                    PathGait::Exact if last => 100.,
+                    PathGait::Exact => 80.,
+                    PathGait::Walk => 18. * 18.,
+                };
+                let off = (pos - Vec3::from_array(point)).with_y(0.);
+                if off.length_squared() < near2 {
+                    *index += 1;
+                    if last {
+                        self.path_ends.insert(actor.clone());
+                        if let PathGait::Round(_) = gait {
+                            *index = 0;
+                        }
+                    }
+                    if let Some(&next) = points.get(*index) {
+                        self.actor_orders
+                            .insert(actor.clone(), ActorOrder::Goto(Vec3::from_array(next)));
+                    }
+                }
+            }
+            self.routes.insert(actor, route);
+        }
     }
 
     fn object_id(&self, name: &str) -> Option<i32> {
@@ -1903,6 +1983,7 @@ impl MissionRuntime {
                 self.guarding.insert(actor, target);
             }
         }
+        self.follow_paths(view);
         self.player_route = None;
         // 0x1000e90b..e92c runs before the thread walk. 0x100f0136
         // accepts the first due verdict only. Earlier writes can be replaced.
@@ -2863,36 +2944,54 @@ impl MissionRuntime {
                     && let Some(points) = self.script.paths.get(path).map(|p| &p.points)
                     && !points.is_empty()
                 {
-                    // Scripts reissue the order each tick. Only the final
-                    // waypoint counts as arrival (t09 CrossPath1).
-                    let pos = self.resolve_actor_pos(id, view).map(|x| x.0);
-                    // A path ordered again after its end was reported starts over.
-                    let again = self.arrivals_read.contains(&actor);
-                    let mut index = match self.routes.get(&actor).filter(|_| !again) {
+                    // Scripts reissue the order each tick, which changes nothing.
+                    // A teleport of this same pass has not moved the car yet.
+                    let pos = actions
+                        .iter()
+                        .rev()
+                        .find_map(|a| match a {
+                            MissionAction::TeleportActor { name, position, .. }
+                                if *name == actor =>
+                            {
+                                Some(*position)
+                            }
+                            _ => None,
+                        })
+                        .or_else(|| self.resolve_actor_pos(id, view).map(|x| x.0));
+                    let gait = if self.pedestrians.contains_key(&id) {
+                        PathGait::Walk
+                    } else {
+                        match name.as_str() {
+                            "goto" => PathGait::Round(40.),
+                            "evade" => PathGait::Round(30.),
+                            _ => PathGait::Exact,
+                        }
+                    };
+                    let under_way = match self.routes.get(&actor) {
                         Some(&Route::Path {
                             path: old,
-                            index: i,
+                            index,
+                            gait: was,
                             ..
                         }) if old == path
+                            && was == gait
                             && matches!(
                                 self.actor_orders.get(&actor),
                                 Some(ActorOrder::Goto(_))
-                            ) =>
+                            )
+                            // A path ordered again after its end was reported starts over.
+                            && (index < points.len() || self.path_ends.contains(&actor)) =>
                         {
-                            i
+                            Some(index)
+                        }
+                        _ => None,
+                    };
+                    let index = under_way.unwrap_or_else(|| match pos {
+                        Some(pos) if name == "goto" && gait != PathGait::Walk => {
+                            path_entry(points, pos)
                         }
                         _ => 0,
-                    };
-                    while index + 1 < points.len()
-                        && pos.is_some_and(|p| {
-                            (p - Vec3::from_array(points[index]))
-                                .with_y(0.0)
-                                .length_squared()
-                                <= 18.0 * 18.0
-                        })
-                    {
-                        index += 1;
-                    }
+                    });
                     // 0x1000a655 and 0x1000a71d store the third argument
                     // as a float in the path controller at +0x84.
                     let speed = arg_val(2) as f32;
@@ -2908,10 +3007,13 @@ impl MissionRuntime {
                             index,
                             speed,
                             intent,
+                            gait,
                         },
                     );
-                    self.arrivals_read.remove(&actor);
-                    let point = Vec3::from_array(points[index]);
+                    if under_way.is_none() {
+                        self.path_ends.remove(&actor);
+                    }
+                    let point = Vec3::from_array(points[index.min(points.len() - 1)]);
                     // Reissued cinematic paths drive USER only during the shot.
                     // A persistent order must not seize control after a skip.
                     if self.camera_depth > 0
@@ -3255,10 +3357,9 @@ impl MissionRuntime {
                 // 0x10010df0 clears the flag as it reads it, and guarding never sets it.
                 let actor = self.actor_name(arg_val(0)).unwrap_or("").to_owned();
                 let pos = self.resolve_actor_pos(arg_val(0), view).map(|x| x.0);
+                let on_path = matches!(self.routes.get(&actor), Some(Route::Path { .. }));
                 let there = match (self.actor_order(&actor), pos) {
-                    (Some(ActorOrder::Goto(_)), _) if matches!(self.routes.get(&actor), Some(Route::Path {path,index,..}) if index+1 < self.script.paths[*path].points.len()) => {
-                        false
-                    }
+                    (Some(ActorOrder::Goto(_)), _) if on_path => self.path_ends.contains(&actor),
                     (Some(ActorOrder::Goto(dst)), Some(p)) => {
                         let dx = p.x - dst.x;
                         let dz = p.z - dst.z;
@@ -3266,7 +3367,12 @@ impl MissionRuntime {
                     }
                     _ => false,
                 };
-                self.threads[tidx].cond = there && self.arrivals_read.insert(actor);
+                self.threads[tidx].cond = there
+                    && if on_path {
+                        self.path_ends.remove(&actor)
+                    } else {
+                        self.arrivals_read.insert(actor)
+                    };
             }
             "isAtFollow" => {
                 // 0x10010e30 consumes the AI result, without resampling poses.

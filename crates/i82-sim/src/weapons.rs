@@ -2241,7 +2241,7 @@ impl AimPoint {
 
 // 0x101bc90e (shots) and 0x101a4a0d (laser) run the same search. Candidates
 // are scored in the firing frame before any obstruction test or range clip.
-fn assisted_aim(
+pub(crate) fn assisted_aim(
     origin: Vec3,
     bore: Vec3,
     up: Vec3,

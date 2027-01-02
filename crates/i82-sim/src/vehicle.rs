@@ -1420,6 +1420,34 @@ impl VehicleState {
         self.is_active() && self.occupied && self.engine_powered()
     }
 
+    /// What the developers' car readout of 0x10069f90 shows, line by line.
+    pub fn telemetry(&self) -> String {
+        let (at, front, speed) = (self.position, self.forward(), self.velocity);
+        let power = engine_power_watts(&self.spec, self.rpm, self.gear, false);
+        let turning = (self.rpm * std::f32::consts::TAU / 60.0).max(1.0);
+        format!(
+            "Car position: x = {:.4} y = {:.4} z = {:.4}\n\
+             Front Vector: x = {:.4} y = {:.4} z = {:.4}\n\
+             Velocity:     x = {:.4} y = {:.4} z = {:.4}\n\
+             Engine Gear:      {}\n\
+             Engine RPM:       {:.4}\n\
+             Engine power:     {power:.4}\n\
+             Engine torque:    {:.4}",
+            at.x,
+            at.y,
+            at.z,
+            front.x,
+            front.y,
+            front.z,
+            speed.x,
+            speed.y,
+            speed.z,
+            self.gear,
+            self.rpm,
+            power / turning,
+        )
+    }
+
     pub(crate) fn engine_powered(&self) -> bool {
         self.engine_running
             && self.internal_damage.engine_multiplier() > 0.

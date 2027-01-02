@@ -146,6 +146,8 @@ struct Puff {
     drift: Vec3,
     /// Smoke with a grey of its own.
     shade: Option<f32>,
+    /// Which quarter of all particles it belongs to, see `in_reach`.
+    class: u8,
 }
 
 impl Puff {
@@ -210,6 +212,7 @@ impl Puff {
             width: if kind == PuffKind::Dust { 2.6 } else { 0.0 },
             drift: Vec3::ZERO,
             shade: None,
+            class: 0,
         }
     }
 
@@ -460,6 +463,7 @@ impl Batch {
 #[derive(Resource)]
 pub struct ShotPuffs {
     puffs: Vec<Puff>,
+    made: u8,
     ribbons: HashMap<u64, Ribbon>,
     /// Where each shot last dropped a puff.
     last: HashMap<u64, Vec3>,
@@ -487,6 +491,7 @@ pub struct ShotPuffs {
 impl Default for ShotPuffs {
     fn default() -> Self {
         Self {
+            made: 0,
             puffs: Vec::new(),
             ribbons: HashMap::new(),
             last: HashMap::new(),
@@ -642,6 +647,25 @@ fn queue(commands: &mut Commands, kind: PuffKind, pos: Vec3, vel: Vec3) {
     });
 }
 
+/// 0x10195fb9..0x10196098: three of four particles only show at some distance from the eye, so
+/// one does not look through a wall of them.
+fn in_reach(p: &Puff, depth: f32, detail: f32) -> bool {
+    use PuffKind::*;
+    if matches!(
+        p.kind,
+        Chaff | Flare | Blaze | CarFlame | Muzzle | DartSmoke | Ember
+    ) {
+        return true;
+    }
+    let (near, far) = match p.class {
+        0 => return true,
+        1 => (6.0, 90.0),
+        2 => (8.0, 130.0),
+        _ => (4.0, 50.0),
+    };
+    (near..=far * (0.5 + 0.5 * detail)).contains(&depth)
+}
+
 impl ShotPuffs {
     pub(crate) fn add(&mut self, kind: PuffKind, pos: Vec3, vel: Vec3) {
         let burning = |k: PuffKind| matches!(k, PuffKind::Fire | PuffKind::Soot);
@@ -656,7 +680,9 @@ impl ShotPuffs {
         if let Some(i) = oldest {
             self.puffs.remove(i);
         }
-        let puff = Puff::new(kind, pos, vel, &mut self.rng);
+        let mut puff = Puff::new(kind, pos, vel, &mut self.rng);
+        self.made = self.made.wrapping_add(1);
+        puff.class = self.made & 3;
         self.puffs.push(puff);
     }
 
@@ -1036,9 +1062,13 @@ impl ShotPuffs {
         self.ribbons.retain(|_, r| r.step(dt));
     }
 
-    fn batches(&self, eye: Vec3, right: Vec3, up: Vec3) -> [Batch; KINDS + 1] {
+    fn batches(&self, eye: Vec3, right: Vec3, up: Vec3, detail: f32) -> [Batch; KINDS + 1] {
+        let ahead = up.cross(right);
         let mut out: [Batch; KINDS + 1] = std::array::from_fn(|_| Batch::default());
         for p in &self.puffs {
+            if !in_reach(p, ahead.dot(p.pos - eye), detail) {
+                continue;
+            }
             let half = p.size() * 0.5;
             if p.kind == PuffKind::Steel {
                 // 0x101961ee: the streak lies along its own way and turns its flat side to us.
@@ -1185,7 +1215,12 @@ pub fn shot_puffs_system(
             .distance_squared(eye)
             .total_cmp(&a.pos.distance_squared(eye))
     });
-    let batches = state.batches(cam.translation(), cam.right().into(), cam.up().into());
+    let batches = state.batches(
+        cam.translation(),
+        cam.right().into(),
+        cam.up().into(),
+        sim.session.world.particle_detail.clamp(0.0, 1.0),
+    );
     for (batch, (mesh, entity)) in batches.into_iter().zip(&state.slots) {
         let Ok(mut visible) = shown.get_mut(*entity) else {
             continue;
@@ -1260,6 +1295,24 @@ pub(crate) fn fill(mesh: &mut Mesh, batch: Batch) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave304_only_a_quarter_of_the_smoke_is_drawn_right_at_the_eye() {
+        let mut puffs = ShotPuffs::default();
+        for _ in 0..8 {
+            puffs.add(PuffKind::Soot, Vec3::ZERO, Vec3::ZERO);
+        }
+        let seen = |depth, detail| {
+            puffs
+                .puffs
+                .iter()
+                .filter(|p| in_reach(p, depth, detail))
+                .count()
+        };
+        assert_eq!([2.0, 5.0, 7.0, 20.0].map(|d| seen(d, 1.0)), [2, 4, 6, 8]);
+        assert_eq!([60.0, 100.0, 200.0].map(|d| seen(d, 1.0)), [6, 4, 2]);
+        assert_eq!(seen(40.0, 0.0), 6);
+    }
 
     #[test]
     fn a_picture_strip_leaves_out_the_smaller_copies() {

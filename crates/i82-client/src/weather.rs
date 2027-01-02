@@ -54,6 +54,15 @@ fn view_box(eye: &GlobalTransform, lens: &Projection) -> (Vec3, Vec3) {
         low = low.min(corner);
         high = high.max(corner);
     }
+    // 0x1018e2a2: every side is 30 m long, out from its end at the eye.
+    let ahead = eye.forward();
+    for axis in 0..3 {
+        if ahead[axis] >= 0.0 {
+            high[axis] = low[axis] + 2.0 * DEPTH;
+        } else {
+            low[axis] = high[axis] - 2.0 * DEPTH;
+        }
+    }
     (low, high)
 }
 

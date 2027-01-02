@@ -10,7 +10,7 @@ use i82_sim::world::SimWorld;
 
 use crate::{ActiveSim, FlyCamera, VfxAssets};
 
-const HALF_WIDTH: f32 = 1.9;
+const HALF_WIDTH: f32 = 1.7;
 const CLEARANCE: f32 = 0.09;
 /// 16 rows make 15 cells before retail starts another strip (0x101a88fa).
 const MAX_CELLS: usize = 15;

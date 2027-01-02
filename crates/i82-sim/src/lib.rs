@@ -3194,39 +3194,34 @@ impl SimSession {
         }
     }
 
-    fn foot_aim(&self, origin: Vec3, dir: Vec3, own: u32) -> Vec3 {
-        let mut best: Option<(f32, f32)> = None;
-        for v in self
+    /// Drivers, guns and people a shot can be drawn to (0x101bc90e).
+    fn aim_points(&self) -> Vec<weapons::AimPoint> {
+        // The list holds drivers, not cars (0x1009187f).
+        let drivers = self
             .vehicles
             .iter()
-            .filter(|v| v.is_active() && v.id != own)
-        {
-            let (lo, hi) = (v.spec.bbox_min, v.spec.bbox_max);
-            let inv = v.rotation.inverse();
-            let (o, d) = (inv * (origin - v.position), inv * dir);
-            let (mut near, mut far) = (0_f32, 100_f32);
-            for axis in [0, 2] {
-                if d[axis].abs() < 1e-4 {
-                    if o[axis] < lo[axis] || o[axis] > hi[axis] {
-                        far = -1.;
-                    }
-                    continue;
-                }
-                let (a, b) = (
-                    (lo[axis] - o[axis]) / d[axis],
-                    (hi[axis] - o[axis]) / d[axis],
-                );
-                near = near.max(a.min(b));
-                far = far.min(a.max(b));
-            }
-            if near > far || best.is_some_and(|(t, _)| t <= near) {
-                continue;
-            }
-            let centre = v.position + v.rotation * ((lo + hi) * 0.5);
-            let reach = ((near + far) * 0.5).max(1.);
-            best = Some((near, ((centre.y - origin.y) / reach).clamp(-1., 1.)));
-        }
-        best.map_or(dir, |(_, slope)| (dir + Vec3::Y * slope).normalize())
+            .filter(|v| v.is_active() && v.occupied)
+            .map(weapons::AimPoint::car);
+        let guns = self.mission_runtime.iter().flat_map(|rt| rt.bunker_aims());
+        let walker = (self.player_control == ControlMode::OnFoot && self.pedestrian.health > 0.)
+            .then(|| weapons::AimPoint::person(u32::MAX, self.pedestrian.position));
+        let others = self
+            .remote_pedestrians
+            .iter()
+            .map(|p| weapons::AimPoint::person(p.peer_id, p.position));
+        drivers.chain(guns).chain(walker).chain(others).collect()
+    }
+
+    /// 0x1007b56e, 0x1009b259: a handgun round gets the same help as the guns of a car.
+    fn handgun_aim(&self, origin: Vec3, dir: Vec3, up: Vec3, owner: u32) -> Vec3 {
+        let points = self.aim_points();
+        weapons::assisted_aim(
+            origin,
+            dir,
+            up,
+            owner,
+            points.into_iter().map(|p| (p.id, p.at)),
+        )
     }
 
     // Story reboarding and maps with no melee markers have no reservation manager.
@@ -4580,28 +4575,7 @@ impl SimSession {
             .flatten()
             .any(weapons::WeaponSlot::aim_assisted)
         {
-            let targets = &mut self.emitters.aim_points;
-            targets.extend(
-                self.vehicles
-                    .iter()
-                    // The list holds drivers, not cars (0x1009187f).
-                    .filter(|v| v.is_active() && v.occupied)
-                    .map(weapons::AimPoint::car),
-            );
-            if let Some(rt) = &self.mission_runtime {
-                targets.extend(rt.bunker_aims());
-            }
-            if self.player_control == ControlMode::OnFoot && self.pedestrian.health > 0. {
-                targets.push(weapons::AimPoint::person(
-                    u32::MAX,
-                    self.pedestrian.position,
-                ));
-            }
-            targets.extend(
-                self.remote_pedestrians
-                    .iter()
-                    .map(|p| weapons::AimPoint::person(p.peer_id, p.position)),
-            );
+            self.emitters.aim_points = self.aim_points();
         }
         self.events.clear();
         for car in &mut self.vehicles {
@@ -5048,6 +5022,7 @@ impl SimSession {
                     aim_dir * (pv.spec.half_length + 0.5)
                 };
                 let origin = pv.position + pv.up() * 1.45 + lateral_offset;
+                let aim_dir = self.handgun_aim(origin, aim_dir, pv.up(), pv.id);
                 let id = self.next_id;
                 self.next_id += 1;
                 self.projectiles
@@ -5131,7 +5106,7 @@ impl SimSession {
                 let id = self.next_id;
                 self.next_id += 1;
                 let shooter_vid = self.vehicles.first().map(|v| v.id).unwrap_or(1);
-                let dir = self.foot_aim(origin, dir, shooter_vid);
+                let dir = self.handgun_aim(origin, dir, Vec3::Y, shooter_vid);
                 self.projectiles
                     .push(Projectile::handgun(id, shooter_vid, origin, dir));
                 self.events.push(SimEvent::WeaponFired {
@@ -7571,7 +7546,9 @@ impl SimSession {
         };
         rt.freeze_actors = self.cheat_freeze_ai && self.local_peer_id.is_none();
         let actions = rt.step(&mut view, dt);
-        for (owner, origin, dir) in rt.take_foot_shots() {
+        let foot_shots = rt.take_foot_shots();
+        for (owner, origin, dir) in foot_shots {
+            let dir = self.handgun_aim(origin, dir, Vec3::Y, owner);
             let id = self.next_id;
             self.next_id += 1;
             self.projectiles
@@ -7584,6 +7561,9 @@ impl SimSession {
                 projectile_id: Some(id),
             });
         }
+        let Some(rt) = self.mission_runtime.as_mut() else {
+            return blasts;
+        };
         // t17 teleports the incoming target in the handoff tick. The
         // interpreter saw its old pose before these actions were applied.
         let refresh_beacon = actions.iter().any(|action| {
@@ -14878,6 +14858,25 @@ Springs = 0
         assert_eq!(contact, 0.0);
         assert!(!spec.shields.fire_shield && !spec.shields.surge_shield);
         assert!(spec.max_armor <= 10_000.0);
+    }
+
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn wave304_a_handgun_round_is_drawn_to_a_driver_near_its_line() {
+        let Some(mut sim) = load_test_session_mode("m10", GameMode::KillFest, true) else {
+            return;
+        };
+        sim.vehicles.truncate(2);
+        let at = sim.vehicles[0].position;
+        sim.vehicles[1].occupied = true;
+        let shoot = |sim: &mut SimSession, aside: f32| {
+            sim.vehicles[1].position = at + Vec3::new(aside, 0., 40.);
+            sim.handgun_aim(at + Vec3::Y, Vec3::Z, Vec3::Y, sim.vehicles[0].id)
+        };
+        assert!(shoot(&mut sim, 2.).x > 0.02);
+        assert_eq!(shoot(&mut sim, 20.), Vec3::Z);
+        sim.vehicles[1].occupied = false;
+        assert_eq!(shoot(&mut sim, 2.), Vec3::Z);
     }
 
     #[test]

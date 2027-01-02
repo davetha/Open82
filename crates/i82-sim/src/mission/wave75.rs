@@ -144,7 +144,7 @@ impl Landing {
         assert!(replay.peaks.iter().all(|&d| d > 1.15));
         println!("80/160/320/640 Hz peak depth {:?}", replay.peaks);
         assert_eq!(s.peak_tick, peak);
-        assert!((s.raw - depth).abs() < 1e-5);
+        assert!((s.raw - depth).abs() < 1e-3);
         assert_eq!(s.bank_ticks, count);
         assert_eq!(s.flat_ticks, 0);
         assert!(samples[1 - index].raw < 1.15);

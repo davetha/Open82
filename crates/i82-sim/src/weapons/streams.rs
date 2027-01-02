@@ -234,7 +234,7 @@ impl Emitters {
         let outlet = drop_mount(shooter, slot) - shooter.forward() * 0.5;
         // A transverse pair of terrain samples forms one row of the strip.
         let row = |point| {
-            let side = shooter.right() * 1.9;
+            let side = shooter.right() * 1.7;
             let edge = |p: Vec3| p.with_y(world.sample_ground(p).height + 0.09);
             (edge(point - side) + edge(point + side)) * 0.5
         };

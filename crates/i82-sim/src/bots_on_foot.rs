@@ -112,6 +112,7 @@ impl SimSession {
                 .run_to_attack(target, &self.world, dt, &mut search_available);
             if let Some(dir) = bot.ped.attack_on_foot(target) {
                 let origin = bot.ped.position + Vec3::Y * 1.45 + dir * 0.6;
+                let dir = self.handgun_aim(origin, dir, Vec3::Y, bot.id);
                 let shot = self.next_id;
                 self.next_id += 1;
                 let round = Projectile::handgun(shot, bot.id, origin, dir);

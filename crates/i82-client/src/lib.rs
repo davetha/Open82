@@ -354,16 +354,14 @@ pub fn sync_debug_overlay_system(
             let v = &sim.session.vehicles[pidx];
             let mph = v.velocity.length() * 2.23694;
             format!(
-                "Arena: {} | Mode: {mode} | Cam: {:?}\nCar: {} ({:.1} MPH, gnd={}) | Pos: ({:.1}, {:.1}, {:.1})\nVehicles: {veh_count} | SimTime: {:.1}s",
+                "Arena: {} | Mode: {mode} | Cam: {:?}\nCar: {} ({:.1} MPH, gnd={})\nVehicles: {veh_count} | SimTime: {:.1}s\n{}",
                 sim.session.world.level_name,
                 sim.cam_mode,
                 v.spec.vdf_file,
                 mph,
                 v.grounded,
-                v.position.x,
-                v.position.y,
-                v.position.z,
-                sim.session.sim_time
+                sim.session.sim_time,
+                v.telemetry(),
             )
         } else {
             let p = &sim.session.pedestrian;
