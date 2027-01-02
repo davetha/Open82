@@ -369,17 +369,25 @@ impl ViewportLayout {
     }
 }
 
-/// The part of a phone menu between the title bar and the bottom keys.
+/// The part of a menu page that scrolls under its title bar.
 #[derive(Component)]
 pub struct ShellScrollBody;
 
-/// How far the open phone menu is scrolled. Rebuilding the screen must not lose the place.
+/// The bar beside a long page, and the handle on it.
+#[derive(Component)]
+pub struct ShellScrollTrack;
+#[derive(Component)]
+pub struct ShellScrollHandle;
+
+/// How far the open menu is scrolled. Rebuilding the screen must not lose the place.
 #[derive(Resource, Default)]
 pub struct ShellScroll {
     screen: Option<ShellScreen>,
     y: f32,
     /// A finger that went down on a menu that can scroll; it presses on release, unless it moved.
     finger: Option<u64>,
+    /// The mouse holds the scroll bar.
+    dragging: bool,
 }
 
 /// What a controller does in the menus: it walks a pointer from button to button.
@@ -413,11 +421,33 @@ pub fn shell_scroll_system(
     touches: Res<Touches>,
     wheel: Option<Res<bevy::input::mouse::AccumulatedMouseScroll>>,
     mut scroll: ResMut<ShellScroll>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    window: Query<&Window, With<PrimaryWindow>>,
     mut body: Query<(&ComputedNode, &mut ScrollPosition), With<ShellScrollBody>>,
+    track: Query<(&ComputedNode, &UiGlobalTransform), With<ShellScrollTrack>>,
+    mut handle: Query<(&mut Node, &mut Visibility), With<ShellScrollHandle>>,
 ) {
     let Some(shell) = shell.filter(|s| s.open) else {
+        scroll.dragging = false;
         return;
     };
+    let held = mouse.pressed(MouseButton::Left) && shell.open_dropdown.is_none();
+    // How far down the bar the pointer is.
+    let on_track = window
+        .single()
+        .ok()
+        .and_then(Window::physical_cursor_position);
+    let on_track = on_track.zip(track.single().ok()).map(|(at, (node, tf))| {
+        let size = node.size();
+        let from_top = at - (tf.translation - size * 0.5);
+        // The bar is thin, so a near miss counts.
+        let hit = (from_top.x - size.x * 0.5).abs() <= size.x
+            && node.contains_point(*tf, Vec2::new(tf.translation.x, at.y));
+        (hit, from_top.y / size.y.max(1.))
+    });
+    scroll.dragging = held
+        && (scroll.dragging
+            || mouse.just_pressed(MouseButton::Left) && on_track.is_some_and(|(hit, _)| hit));
     if scroll.screen != Some(shell.screen) {
         scroll.screen = Some(shell.screen);
         scroll.y = 0.;
@@ -439,7 +469,21 @@ pub fn shell_scroll_system(
         }
         // A screen that was just rebuilt has no size yet.
         if node.size().y > 0. {
-            scroll.y = scroll.y.clamp(0., scroll_range(node));
+            let range = scroll_range(node);
+            let shown = (node.size().y / node.content_size().y.max(1.)).clamp(0.05, 1.);
+            if let Some((_, down)) = on_track.filter(|_| scroll.dragging && shown < 1.) {
+                scroll.y = (down - shown * 0.5) / (1. - shown) * range;
+            }
+            scroll.y = scroll.y.clamp(0., range);
+            for (mut bar, mut seen) in &mut handle {
+                bar.height = Val::Percent(shown * 100.);
+                bar.top = Val::Percent(scroll.y / range.max(1.) * (1. - shown) * 100.);
+                *seen = if range > 1. {
+                    Visibility::Inherited
+                } else {
+                    Visibility::Hidden
+                };
+            }
         }
         if position.y != scroll.y {
             position.y = scroll.y;
@@ -1233,6 +1277,7 @@ pub fn rebuild_shell_ui_system(
             };
 
             render_header(&mut commands, upper_bay, shell);
+            let upper_bay = spawn_scrolling_body(&mut commands, upper_bay);
 
             match shell.screen {
                 ShellScreen::Trip => render_trip_screen(&mut commands, upper_bay, shell, &chrome),
@@ -1765,6 +1810,53 @@ fn render_pause_strip(
         C_RED,
         chrome,
     );
+}
+
+/// The place below the title bar. A page that is too long for it scrolls, with a bar at its side.
+fn spawn_scrolling_body(commands: &mut Commands, parent: Entity) -> Entity {
+    let fill = Node {
+        width: Val::Percent(100.0),
+        flex_grow: 1.0,
+        flex_basis: Val::Px(0.0),
+        min_height: Val::Px(0.0),
+        flex_direction: FlexDirection::Column,
+        ..default()
+    };
+    let frame = commands.spawn((ChildOf(parent), fill.clone())).id();
+    commands.spawn((
+        ChildOf(frame),
+        ShellScrollTrack,
+        Node {
+            position_type: PositionType::Absolute,
+            right: Val::Px(-11.0),
+            top: Val::Px(0.0),
+            bottom: Val::Px(0.0),
+            width: Val::Px(7.0),
+            ..default()
+        },
+        children![(
+            ShellScrollHandle,
+            BackgroundColor(C_AMBER),
+            Visibility::Hidden,
+            Node {
+                position_type: PositionType::Absolute,
+                width: Val::Percent(100.0),
+                ..default()
+            },
+        )],
+    ));
+    commands
+        .spawn((
+            ChildOf(frame),
+            ShellScrollBody,
+            ScrollPosition::default(),
+            Node {
+                row_gap: Val::Px(10.0),
+                overflow: Overflow::scroll_y(),
+                ..fill
+            },
+        ))
+        .id()
 }
 
 fn render_header(commands: &mut Commands, parent: Entity, shell: &ShellState) {

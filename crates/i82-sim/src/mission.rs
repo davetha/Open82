@@ -2048,7 +2048,7 @@ impl MissionRuntime {
                             self.next_walker = id + 1;
                         }
                         if let Some(dir) = ped.attack_on_foot(target) {
-                            let origin = ped.position + Vec3::Y * 1.45 + dir * 0.6;
+                            let origin = ped.muzzle(dir);
                             self.foot_shots.push((person_id(id), origin, dir));
                         }
                         continue;

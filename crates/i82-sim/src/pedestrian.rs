@@ -307,6 +307,8 @@ const ROLL_SPEEDS: [f32; 2] = [3.754_583 / 1.511_111, 4.576_651 / 1.511_111];
 // 0x10092434 indexes clip 23 on Taurus (0x1026eec8 + 0x28).
 // PEDO advances the clip clock as a stored float at 0x10097889.
 pub const HANDGUN_INTERVAL: f32 = 0.45;
+/// The node "POF" of the figures at the start of a shot.
+const MUZZLE: Vec3 = Vec3::new(-0.12, 1.6, 0.7);
 pub(crate) const PED_GRAVITY: f32 = 9.8;
 // Reach past the chassis box. The running game stops a walker 2.03 m from the
 // center line of a Dover, whose half width is 1.15 m.
@@ -600,8 +602,13 @@ impl PedestrianState {
             return None;
         }
         self.handgun_cooldown = HANDGUN_INTERVAL;
-        // Muzzle at 1.45 m, aimed at the middle of a body or chassis.
-        Some((to - Vec3::Y * 0.65).normalize())
+        // From the muzzle to the middle of a body or chassis.
+        Some((to + Vec3::Y * (0.8 - MUZZLE.y)).normalize())
+    }
+
+    /// 0x1009b10b: a shot leaves the tip of the gun, which points along `dir`.
+    pub(crate) fn muzzle(&self, dir: Vec3) -> Vec3 {
+        self.position + Quat::from_rotation_y(dir.x.atan2(dir.z)) * MUZZLE
     }
 
     pub(crate) fn take_hits(

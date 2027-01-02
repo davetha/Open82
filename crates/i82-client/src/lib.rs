@@ -7680,6 +7680,12 @@ pub fn sync_laser_beams_system(
     }
 }
 
+/// 0x1019f230: a round's model flies along its own +Z. The streak of a bullet starts at the gun
+/// and reaches forward from there.
+fn flight_pose(p: &i82_sim::weapons::Projectile) -> Transform {
+    Transform::from_translation(p.position).looking_to(-p.velocity.normalize_or(Vec3::Z), Vec3::Y)
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn sync_sim_visuals_system(
     mut commands: Commands,
@@ -8072,9 +8078,7 @@ pub fn sync_sim_visuals_system(
         let mut existing_proj: HashMap<u64, Entity> = HashMap::new();
         for (e, pv, mut tf) in &mut proj_q {
             if let Some(p) = sim.projectiles.iter().find(|p| p.id == pv.projectile_id) {
-                tf.translation = p.position;
-                let dir = p.velocity.normalize_or(Vec3::Z);
-                tf.look_to(dir, Vec3::Y);
+                *tf = flight_pose(p);
                 existing_proj.insert(pv.projectile_id, e);
             } else {
                 commands.entity(e).despawn();
@@ -8091,8 +8095,7 @@ pub fn sync_sim_visuals_system(
             {
                 continue;
             }
-            let mut tf = Transform::from_translation(p.position);
-            tf.look_to(p.velocity.normalize_or(Vec3::Z), Vec3::Y);
+            let mut tf = flight_pose(p);
             let sbx_name = match p.class {
                 WeaponClass::Rocket => Some("mrlfirit.sbx"),
                 // Retail DLL (`i82sim.unpacked.dll` string table): in-flight IR & Radar
@@ -17520,6 +17523,29 @@ fn resolve_ignition_transition_wav(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bullet_flies_with_its_streak_ahead() {
+        let velocity = Vec3::new(30.0, 5.0, -40.0);
+        let round = i82_sim::weapons::Projectile {
+            id: 1,
+            owner_vehicle_id: 1,
+            class: WeaponClass::Slug,
+            position: Vec3::ONE,
+            velocity,
+            max_speed: 100.0,
+            damage: 10.0,
+            splash_radius: 0.0,
+            remaining_life: 1.5,
+            target_vehicle_id: None,
+            cosmetic: false,
+            from_handgun: true,
+            flight: Default::default(),
+        };
+        let pose = flight_pose(&round);
+        assert_eq!(pose.translation, Vec3::ONE);
+        assert!((pose.rotation * Vec3::Z).dot(velocity.normalize()) > 0.999);
+    }
 
     #[test]
     fn vehicle_handgun_switches_sides_fires_and_holsters_only_for_the_driver() {

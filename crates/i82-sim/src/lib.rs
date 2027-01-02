@@ -5155,7 +5155,7 @@ impl SimSession {
                     0.
                 };
                 let dir = Quat::from_rotation_y(self.pedestrian.yaw + side) * Vec3::Z;
-                let origin = self.pedestrian.position + Vec3::Y * 1.45 + dir * 0.6;
+                let origin = self.pedestrian.muzzle(dir);
                 let id = self.next_id;
                 self.next_id += 1;
                 let shooter_vid = self.vehicles.first().map(|v| v.id).unwrap_or(1);
@@ -8127,6 +8127,21 @@ mod tests {
         Some(SimSession::from_arena_with_mode(
             &msa_name, &msa, mrm, &vfs, None, mode, bots,
         ))
+    }
+
+    #[test]
+    fn a_shot_on_foot_leaves_the_gun() {
+        let ped = PedestrianState {
+            position: Vec3::new(5., 2., 7.),
+            ..Default::default()
+        };
+        // Ahead of the body and on its right side, wherever it aims.
+        for dir in [Vec3::Z, Vec3::X, Vec3::NEG_Z] {
+            let tip = ped.muzzle(dir) - ped.position;
+            assert!((tip.dot(dir) - 0.7).abs() < 1e-4);
+            assert!((tip.dot(dir.cross(Vec3::Y)) - 0.12).abs() < 1e-4);
+            assert!((tip.y - 1.6).abs() < 1e-4);
+        }
     }
 
     #[test]
