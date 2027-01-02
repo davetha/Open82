@@ -1779,6 +1779,14 @@ impl MissionRuntime {
         (!points.is_empty()).then_some(last)
     }
 
+    /// The way a path runs at point `index`: from the point before it, or at the start to the next.
+    pub(crate) fn path_heading(&self, path: usize, index: usize) -> Option<Vec3> {
+        let points = &self.script.paths.get(path)?.points;
+        let from = index.saturating_sub(1);
+        let at = |i: usize| points.get(i).map(|p| Vec3::from_array(*p).with_y(0.));
+        (at(from + 1)? - at(from)?).try_normalize()
+    }
+
     pub(crate) fn path_target(&self, v: &VehicleState, world: &SimWorld) -> Option<&str> {
         let (ActorOrder::Goto(_), Some(Route::Path { path, intent, .. })) =
             self.vehicle_order(v)?

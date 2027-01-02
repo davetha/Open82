@@ -116,6 +116,7 @@ pub(crate) fn build_mode_sync_packet_json(session: &SimSession) -> String {
 }
 
 pub mod base_signs;
+mod free_eye;
 #[cfg(not(target_arch = "wasm32"))]
 mod gamepad;
 pub mod ground_strips;
@@ -600,6 +601,9 @@ pub struct ActiveSim {
     pub watching: Option<u32>,
     /// Lost Feature: how far back the chase view stands, 1 being the original's distance.
     pub chase_distance: f32,
+    /// Lost Feature: the view nobody could switch on.
+    pub free_eye: Option<free_eye::FreeEye>,
+    eye_keys: free_eye::EyeKeys,
     /// The player has just let go of a distance key.
     pub chase_distance_chosen: bool,
     /// How long the own car has been lying on its roof.
@@ -3728,6 +3732,8 @@ pub fn spawn_playable_arena(
             binoculars: false,
             watching: None,
             chase_distance: 1.0,
+            free_eye: None,
+            eye_keys: default(),
             chase_distance_chosen: false,
             on_roof_for: 0.0,
             scores_at_end: false,
@@ -4330,6 +4336,7 @@ fn hud_view(sim: &ActiveSim) -> CameraMode {
         _ if wrecked
             || sim.binoculars
             || sim.watching.is_some()
+            || sim.free_eye.is_some()
             || match_end_view_active(&sim.session) =>
         {
             CameraMode::Cinematic
@@ -4938,6 +4945,57 @@ pub fn step_simulation_system(
     {
         sim_res.watching = None;
     }
+    let zoom = f32::from(keys.pressed(kb.view_farther)) - f32::from(keys.pressed(kb.view_nearer));
+    if keys.just_pressed(KeyCode::F10) && !kb.uses(KeyCode::F10) && may_watch {
+        sim_res.cam_mode = CameraMode::Chase;
+        sim_res.binoculars = false;
+        let hint = match &mut sim_res.free_eye {
+            Some(eye) => {
+                eye.other_mode();
+                if eye.orbits() {
+                    "Free Eye: circling. Arrows, + and -. F2 ends it."
+                } else {
+                    "Free Eye: flying. Arrows, + and -, Page Up, Home. F2 ends it."
+                }
+            }
+            None => {
+                sim_res.free_eye = Some(default());
+                "Free Eye: flying. Arrows, + and -, Page Up, Home. F10 circles, F2 ends it."
+            }
+        };
+        sim_res.session.push_feed(hint.to_string());
+    }
+    if !may_watch || sim_res.cam_mode != CameraMode::Chase || keys.just_pressed(kb.view_chase) {
+        sim_res.free_eye = None;
+    }
+    // These keys steer the view, not the car.
+    let without_arrows;
+    let keys = if sim_res.free_eye.is_some() {
+        let held = |plus, minus| f32::from(keys.pressed(plus)) - f32::from(keys.pressed(minus));
+        sim_res.eye_keys = free_eye::EyeKeys {
+            left: held(KeyCode::ArrowLeft, KeyCode::ArrowRight),
+            ahead: held(KeyCode::ArrowUp, KeyCode::ArrowDown),
+            up: held(KeyCode::PageUp, KeyCode::Home),
+            farther: zoom,
+        };
+        let mut rest = keys.clone();
+        for key in [
+            KeyCode::ArrowLeft,
+            KeyCode::ArrowRight,
+            KeyCode::ArrowUp,
+            KeyCode::ArrowDown,
+            KeyCode::PageUp,
+            KeyCode::Home,
+            kb.view_farther,
+            kb.view_nearer,
+        ] {
+            rest.reset(key);
+        }
+        without_arrows = rest;
+        &without_arrows
+    } else {
+        keys
+    };
     let zoom = f32::from(keys.pressed(kb.view_farther)) - f32::from(keys.pressed(kb.view_nearer));
     sim_res.chase_distance = if lost {
         (sim_res.chase_distance * (zoom * time.delta_secs().min(0.1)).exp()).clamp(0.6, 4.0)
@@ -12396,6 +12454,12 @@ pub fn camera_controller_system(
         }
 
         if let Some(view) = sim_res.scene.camera(sim_res.interp_alpha()) {
+            *tf = view;
+            (cam.yaw, cam.pitch, _) = tf.rotation.to_euler(EulerRot::YXZ);
+            return;
+        }
+
+        if let Some(view) = sim_res.free_eye_view(&tf, dt) {
             *tf = view;
             (cam.yaw, cam.pitch, _) = tf.rotation.to_euler(EulerRot::YXZ);
             return;

@@ -8942,20 +8942,20 @@ fn wave124_skid_and_wheel_torque() {
 fn wave124_tactic_rows() {
     use crate::ai::{Tactic::*, attack_tactic};
     let cars = wave103_roster();
-    for (profile, seed, expected, track) in [
-        (0, 13, Ram, true),
-        (0, 10, Flee, false),
-        (1, 1, MinMax, true),
-        (2, 1, Gunner, true),
-        (3, 1, Flee, false),
-        (4, 2, Gunner, true),
-        (4, 4, Flee, true),
-        (0, 1, Brave, true),
+    for (profile, seed, expected) in [
+        (0, 13, Ram),
+        (0, 10, Flee),
+        (1, 1, MinMax),
+        (2, 1, Gunner),
+        (3, 1, Flee),
+        (4, 2, Gunner),
+        (4, 4, Flee),
+        (0, 1, Brave),
     ] {
         let mut bot = cars[1].clone();
         let mut rng = seed;
         let tactic = attack_tactic(&bot, &cars[0], profile, 1., &mut rng).unwrap();
-        assert_eq!((tactic.kind, tactic.track), (expected, track));
+        assert_eq!(tactic.kind, expected);
         bot.bot_tactic = Some(tactic);
         let saved = rng;
         attack_tactic(&bot, &cars[0], profile, 1.5, &mut rng).unwrap();
@@ -8963,7 +8963,7 @@ fn wave124_tactic_rows() {
         let next = attack_tactic(&bot, &cars[0], profile, 30., &mut rng).unwrap();
         assert_ne!(saved, rng);
         println!(
-            "MISSION w124 row {profile} {seed} {expected:?} {track} {:?} {rng}",
+            "MISSION w124 row {profile} {seed} {expected:?} {:?} {rng}",
             next.kind
         );
     }
@@ -9032,7 +9032,7 @@ fn wave125_attack_orders() {
     let same = attack_order(&bot, enemy, Some(4), false, 24., &mut rng).unwrap();
     assert_eq!((same.kind, rng), (Gunner, 415139642));
     let flee = attack_tactic(&bot, enemy, 0, 1., &mut 10).unwrap();
-    assert_eq!((flee.kind, flee.until, flee.track), (Flee, 11., false));
+    assert_eq!((flee.kind, flee.until), (Flee, 11.));
     println!(
         "MISSION w125 orders {:?} {rng} {} {}",
         normal.kind, normal.until, flee.until
@@ -11963,10 +11963,10 @@ fn wave139_tactics() {
     bot.bot_nav_triangle = Some(0);
     let mut rng = 1;
     let ram = attack_order(&bot, &enemy, None, true, 0., &mut rng).unwrap();
-    assert!(ram.kind == Tactic::Ram && ram.track && ram.until.is_infinite());
+    assert!(ram.kind == Tactic::Ram && ram.until.is_infinite());
     assert_eq!(rng, 1);
     let mut mesh = attack_order(&bot, &enemy, Some(0), false, 0., &mut rng).unwrap();
-    assert!(mesh.kind == Tactic::Mesh && mesh.track);
+    assert!(mesh.kind == Tactic::Mesh);
     assert!((14.0..18.0).contains(&mesh.until));
     for (offset, evade) in [
         (Vec3::Y * 18., false),

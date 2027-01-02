@@ -624,7 +624,7 @@ pub(super) fn race(
     let mut aim = path_aim(bot, reach).unwrap_or(goal);
     if keeps_aside(bot, now, rng) && close {
         let ahead = (aim - bot.position).with_y(0.).normalize_or_zero();
-        aim += Vec3::new(-ahead.z, 0., ahead.x) * 5.;
+        aim += Vec3::new(ahead.z, 0., -ahead.x) * 5.;
     }
     let fwd = heading(bot.yaw);
     let to = (aim - bot.position).with_y(0.).normalize_or(fwd);
@@ -799,20 +799,19 @@ fn keeps_aside(bot: &mut VehicleState, now: f32, rng: &mut u32) -> bool {
 }
 
 /// 0x1001c480 swings between the path and a line 5 m beside it while the pursuer is within 90 m.
+/// `along` is the way the path runs at this point, not the way to it (0x10019b39).
 pub(super) fn zigzag(
     bot: &mut VehicleState,
     point: Vec3,
+    along: Vec3,
     threat: &VehicleState,
     time: f32,
     rng: &mut u32,
 ) -> Vec3 {
-    let leg = (point - bot.position).with_y(0.);
     let beside = keeps_aside(bot, time, rng);
-    if !beside || leg.length() < 22. || bot.position.distance_squared(threat.position) >= 90. * 90.
-    {
+    if !beside || bot.position.distance_squared(threat.position) >= 90. * 90. {
         return point;
     }
-    let along = leg.normalize();
     point + Vec3::new(along.z, 0., -along.x) * 5.
 }
 
@@ -1306,7 +1305,6 @@ pub(crate) struct AttackTactic {
     reverse: Option<(f32, f32)>,
     forced: bool,
     pub(crate) kind: Tactic,
-    pub(crate) track: bool,
 }
 
 // What the original writes to its `aistate.txt` for one chosen bot (0x10007f10), by its names.
@@ -1446,7 +1444,6 @@ pub(crate) fn attack_order(
             profile: 4,
             forced: true,
             kind: Tactic::Ram,
-            track: true,
             until: f32::INFINITY,
             escape_from: None,
             mesh_drive: MeshDrive::Direct,
@@ -1489,9 +1486,10 @@ pub(crate) fn attack_tactic(
     }
     let mesh = bot.bot_nav_triangle.is_some();
     let kind = choose_tactic(profile, mesh, enemy.on_foot, current.map(|t| t.kind), rng);
-    // 0x10022626..0x100226bc clears +0x15c unless profile > rand()%4.
-    // The other vehicle tactics install the target unconditionally.
-    let track = kind != Tactic::Flee || profile as u32 > crt_draw(rng) % 4;
+    // 0x10022626 rolls for the target at +0x15c, which the order itself puts back (0x10024e8a).
+    if kind == Tactic::Flee {
+        crt_draw(rng);
+    }
     let duration = match kind {
         Tactic::MinMax => 16.,
         Tactic::Ram => 7.,
@@ -1512,7 +1510,6 @@ pub(crate) fn attack_tactic(
         handler: Handler::Base,
         reverse: None,
         kind,
-        track,
     })
 }
 

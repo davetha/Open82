@@ -120,7 +120,8 @@ fn load_radar_sweep_centered(
             }
             let dst = ((sh - 1 - y) * cw + sw + x) * 4;
             // The original adds the picture to the screen: brightness is coverage.
-            canvas[dst..dst + 4].copy_from_slice(&[255, 255, 255, luma]);
+            // 0x1014e50c gives it the green 0xFF00FF40.
+            canvas[dst..dst + 4].copy_from_slice(&[0, 255, 64, luma]);
         }
     }
     let img = Image::new(
@@ -1264,14 +1265,16 @@ fn sync_compact_hud_scale_system(
     let Ok(win) = windows.single() else {
         return;
     };
-    let width = if win.height() > win.width() {
-        Val::Px(96.0)
+    // Four in a row as in 1999, or two by two on an upright screen.
+    let (width, wrap) = if win.height() > win.width() {
+        (Val::Px(96.0), FlexWrap::Wrap)
     } else {
-        Val::Auto
+        (Val::Auto, FlexWrap::NoWrap)
     };
     for mut node in &mut corners {
-        if node.width != width {
+        if node.width != width || node.flex_wrap != wrap {
             node.width = width;
+            node.flex_wrap = wrap;
         }
     }
     for (gauge, mut node) in &mut gauges {

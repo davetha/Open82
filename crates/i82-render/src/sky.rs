@@ -179,6 +179,15 @@ fn soften(color: Color) -> Color {
     color.mix(&LinearRgba::rgb(most, most, most).into(), white)
 }
 
+/// Light from the side away from the sun: the blue of a day sky, but the sun's own colour when
+/// that is strong, or a sunset would leave white things cold.
+fn fill_color(sun: Color) -> Color {
+    let c = sun.to_srgba();
+    let most = c.red.max(c.green).max(c.blue);
+    let strength = (most - c.red.min(c.green).min(c.blue)) / most.max(1e-3);
+    Color::srgb(0.67, 0.81, 1.0).mix(&sun, ((strength - 0.35) / 0.25).clamp(0.0, 1.0))
+}
+
 /// The sky dome, or with `below` the part under the horizon, whose picture spans two degrees.
 fn build_sky_dome_mesh(radius: f32, rings: usize, sectors: usize, below: bool) -> Mesh {
     let mut positions = Vec::new();
@@ -850,7 +859,7 @@ pub(crate) fn spawn_sky_with_fog(
             let opposite = Vec3::new(-sun_dir.x, 0.0, -sun_dir.z).normalize_or(Vec3::X);
             commands.spawn((
                 DirectionalLight {
-                    color: Color::srgb(0.67, 0.81, 1.0),
+                    color: fill_color(lighting.surface_sun_color),
                     illuminance: lighting.surface_sun_illuminance * 0.18 / sun_gain,
                     shadow_maps_enabled: false,
                     ..default()

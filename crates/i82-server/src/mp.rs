@@ -884,6 +884,11 @@ struct StoredHazard {
     expires_at: std::time::Instant,
 }
 
+/// Hot Potato never waits for a player to ask for the next car (shell 0x100952a0).
+fn always_respawns(mode: &str) -> bool {
+    mode.eq_ignore_ascii_case("potato")
+}
+
 // The original also allows teams in Scored (shell 0x10095d90).
 fn has_team_choice(mode: &str) -> bool {
     mode.eq_ignore_ascii_case("killfest") || mode.eq_ignore_ascii_case("scored")
@@ -1936,6 +1941,7 @@ impl MpHub {
         };
         let potato_timer_sec = req.potato_timer_sec.clamp(15, 300);
         let max_value = req.max_value;
+        let auto_respawn = req.auto_respawn || always_respawns(&mode);
         let max_weight_class = normalize_weight_class(&req.max_weight_class);
         let host_flags = normalize_restrict_flags(req.restrict_flags);
         let restrict_flags = merged_flags(
@@ -1971,7 +1977,7 @@ impl MpHub {
             max_value,
             max_weight_class: max_weight_class.clone(),
             restrict_flags: restrict_flags.clone(),
-            auto_respawn: req.auto_respawn,
+            auto_respawn,
             sync_launch: req.sync_launch,
             launched: false,
             persistent: false,
@@ -1996,7 +2002,7 @@ impl MpHub {
                 max_weight_class,
                 host_flags,
                 restrict_flags,
-                auto_respawn: req.auto_respawn,
+                auto_respawn,
                 sync_launch: req.sync_launch,
                 launched: false,
                 custom_bots,
@@ -2943,6 +2949,7 @@ impl MpHub {
                                             }
                                             self.refresh_map_rules(r);
                                             r.mode = mode.clone();
+                                            r.auto_respawn |= always_respawns(&mode);
                                             r.team_count = next_team_count;
                                             if let Some(sl) = sync_launch {
                                                 r.sync_launch = sl;

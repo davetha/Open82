@@ -5018,7 +5018,6 @@ impl SimSession {
         let solo_ai =
             self.local_peer_id.is_none() && self.bots_enabled && self.remote_vehicle_ids.is_empty();
         let mut bot_targets = vec![None; self.vehicles.len()];
-        let mut untracked = vec![false; self.vehicles.len()];
         let controller_target = |v: &VehicleState| match self
             .mission_runtime
             .as_ref()
@@ -5567,6 +5566,7 @@ impl SimSession {
                                 speed,
                                 intent,
                                 path,
+                                index,
                                 ..
                             }) = route
                             {
@@ -5578,14 +5578,15 @@ impl SimSession {
                                         .and_then(|rt| rt.actor_name(id))
                                     && let Some(threat) = mission_target(name)
                                 {
-                                    let by_hand = self
-                                        .mission_runtime
-                                        .as_ref()
-                                        .is_some_and(|rt| rt.evades_by_hand(path, &self.world));
+                                    let rt = self.mission_runtime.as_ref();
+                                    let by_hand =
+                                        rt.is_some_and(|rt| rt.evades_by_hand(path, &self.world));
                                     point = if by_hand {
                                         ai::zigzag(
                                             veh,
                                             point,
+                                            rt.and_then(|rt| rt.path_heading(path, index))
+                                                .unwrap_or_default(),
                                             threat,
                                             self.sim_time,
                                             &mut self.ai_gun_rng,
@@ -5736,9 +5737,6 @@ impl SimSession {
                         );
                         tactic.remember_pedal(bot_inputs[vi]);
                         veh.bot_tactic = Some(tactic);
-                        // 0x10024e8a: who flees loses the seeker's target, but the guns and mines
-                        // still get the one of the order.
-                        untracked[vi] = !tactic.track;
                     }
                     if order.is_none() && !bot_inputs[vi].steer_is_analog {
                         ai::smooth_steering(veh, &mut bot_inputs[vi], dt);
@@ -5816,8 +5814,8 @@ impl SimSession {
                 {
                     let nearest_enemy = bot_targets[vi];
 
-                    let seen = nearest_enemy.filter(|_| !untracked[vi]);
-                    let locked = self.update_bot_lock(vi, seen, dt);
+                    // 0x10024e8a: seeker and weapons get the target of the order, fleeing or not.
+                    let locked = self.update_bot_lock(vi, nearest_enemy, dt);
                     if self.vehicles[vi].bot_lock_progress > 0.
                         && nearest_enemy.is_some_and(|enemy| Some(enemy.id) == p_vid)
                     {

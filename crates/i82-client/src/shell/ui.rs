@@ -3872,11 +3872,18 @@ fn render_host_mp_screen(
         ShellAction::HostToggleSyncLaunch,
         chrome,
     );
+    // Shell 0x100952a0: this mode never asks.
+    let mode = ONLINE_GAME_MODES[shell.host_mode_idx % ONLINE_GAME_MODES.len()];
+    let potato = mode == GameMode::HotPotato;
     spawn_push_btn(
         commands,
         form,
         "Room-Wide Auto-Respawn (4.5s Automatic)",
-        if shell.host_auto_respawn { "ON" } else { "OFF" },
+        if potato {
+            "ON (HOT POTATO)"
+        } else {
+            on_off(shell.host_auto_respawn)
+        },
         ShellAction::HostToggleAutoRespawn,
         chrome,
     );
@@ -5490,7 +5497,7 @@ fn render_lost_features_screen(
     spawn_push_btn(
         commands,
         parent,
-        "Lost Features Mod (Cut Bikes / UFO / Heli / Robot / m07a / Low Gravity / Land Mines / Cut Weapons / Cut Audio / Base Signs / Old Loading Screen / Binoculars / Save Here (F6, F8) / Slow Motion / View Other Cars / Chase Distance / 3D Explosions / Desert Plants / Punch on Foot / Uncut Meeting at the Base)",
+        "Lost Features Mod (Cut Bikes / UFO / Heli / Robot / m07a / Low Gravity / Land Mines / Cut Weapons / Cut Audio / Base Signs / Old Loading Screen / Binoculars / Save Here (F6, F8) / Slow Motion / View Other Cars / Free Eye Camera (F10) / Chase Distance / 3D Explosions / Desert Plants / Punch on Foot / Uncut Meeting at the Base)",
         if shell.lost_features { "ON" } else { "OFF" },
         ShellAction::LostToggleMaster,
         chrome,
