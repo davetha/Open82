@@ -745,6 +745,7 @@ pub struct SimWorld {
     bsp_breakaways: Vec<bool>,
     /// Placements a car hits as plain boxes, which push back harder than a mesh.
     pub(crate) solid_boxes: BTreeSet<u32>,
+    pub(crate) solid_poles: BTreeSet<u32>,
     texture_materials: Vec<Material>,
     road_tiles: RoadTiles,
     pub(crate) road_cells: HashSet<(i32, i32)>,
@@ -772,6 +773,8 @@ pub struct SimWorld {
     tower_effects: BTreeMap<u32, Vec3>,
     // STRU actor origins differ from the centers of aggregate collision boxes.
     prop_origins: BTreeMap<u32, Vec3>,
+    /// Where the last shot met each prop (+0x254). Long ones start to fall there.
+    pub prop_contacts: BTreeMap<u32, Vec3>,
     pub(crate) breakable_boxes: BTreeMap<u32, Vec<SolidBoxCollider>>,
     pub(crate) bunker_colliders: BTreeMap<u32, SolidBoxCollider>,
     /// Mesh collider that takes over when a prop with an `H_DEAD` wreck breaks.
@@ -1324,6 +1327,7 @@ impl SimWorld {
         let mut probe_excluded = vec![false; msa.objects.len()];
         let mut bsp_breakaways = vec![false; msa.objects.len()];
         let mut solid_boxes = BTreeSet::new();
+        let mut solid_poles = BTreeSet::new();
         let mut tower_effects = BTreeMap::new();
         let mut breakable_boxes = BTreeMap::new();
         let mut bunker_colliders = BTreeMap::new();
@@ -1575,8 +1579,13 @@ impl SimWorld {
                 || file_low.contains("hngr")
                 || file_low.contains("tnl");
             // Poles have a handler of their own.
-            if !use_mesh_collision && !model.nodes.iter().any(|n| n.name.starts_with("H_POL")) {
-                solid_boxes.insert(placement_idx as u32);
+            if !use_mesh_collision {
+                let pole = model.nodes.iter().any(|n| n.name.starts_with("H_POL"));
+                if pole {
+                    solid_poles.insert(placement_idx as u32);
+                } else {
+                    solid_boxes.insert(placement_idx as u32);
+                }
             }
 
             let (boxes, camera_boxes, floor_tris, wall_tris, leaf_floor_tris, leaf_wall_tris) =
@@ -1869,6 +1878,7 @@ impl SimWorld {
             probe_excluded,
             bsp_breakaways,
             solid_boxes,
+            solid_poles,
             box_props,
             entity_audio,
             texture_materials,
@@ -1893,6 +1903,7 @@ impl SimWorld {
             box_colliders,
             camera_occluder_boxes,
             tower_effects,
+            prop_contacts: BTreeMap::new(),
             prop_origins: breakables
                 .iter()
                 .map(|p| {

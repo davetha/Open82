@@ -8968,8 +8968,8 @@ pub fn sync_cockpit_lamps_system(
             continue;
         };
         let (value, place) = match readout.kind {
-            i82_render::CockpitReadoutKind::Mph(p) => (v.speed_mps * 2.236_936, p),
-            i82_render::CockpitReadoutKind::Rpm(p) => (v.rpm / 100.0, p),
+            i82_render::CockpitReadoutKind::Mph(p) => (v.shown_mph(), p),
+            i82_render::CockpitReadoutKind::Rpm(p) => ((v.rpm.round() / 100.0).floor(), p),
             i82_render::CockpitReadoutKind::Internal => {
                 let total = (v.spec.max_internal + v.spec.max_armor).max(1.0);
                 let share = (v.internal / total).clamp(0.0, 1.0);
@@ -9017,7 +9017,7 @@ pub fn sync_cockpit_lamps_system(
                 (q, q as f32 / 100.0)
             }
             i82_render::CockpitGaugeKind::Speed => {
-                let mph = v.speed_mps * 2.236_936;
+                let mph = v.shown_mph();
                 let f = (mph / 160.0).clamp(0.0, 1.0);
                 let q = (f * 8.0).round() as i16;
                 (q, q as f32 / 8.0)
@@ -10839,6 +10839,12 @@ pub fn sync_breakable_props_system(
         commands.entity(entity).despawn();
         let hit = -(bp.initial_transform.rotation.inverse() * prop.impact_velocity)
             .normalize_or(Vec3::ONE);
+        let at = (sim_res.session.world.prop_contacts.get(&bp.prop_id)).map(|p| {
+            bp.initial_transform
+                .to_matrix()
+                .inverse()
+                .transform_point3(*p)
+        });
         let parts = heap
             .iter()
             .flat_map(|piece| piece.parts.iter().map(move |part| (piece, part)));
@@ -10849,6 +10855,7 @@ pub fn sync_breakable_props_system(
                 &meshes,
                 (part.0, &part.1),
                 hit,
+                at,
                 piece.down * above.max(0.0),
                 bp.prop_id.wrapping_mul(31) ^ i as u32,
             );

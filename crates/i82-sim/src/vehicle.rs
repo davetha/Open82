@@ -2269,6 +2269,11 @@ impl VehicleState {
         self.speed_mps * 2.236_936_3
     }
 
+    /// What the instruments show: falling counts too (0x10100d51).
+    pub fn shown_mph(&self) -> f32 {
+        self.velocity.length() * 2.236_936_3
+    }
+
     pub fn condition_fraction(&self) -> f32 {
         let total = (self.spec.max_armor + self.spec.max_internal).max(1.0);
         ((self.armor + self.internal) / total).clamp(0.0, 1.0)
@@ -4312,10 +4317,12 @@ fn integrate_vehicle(
             v.velocity -= hit.normal * vn;
         } else {
             v.position = candidate;
-            // Box: 0x101dd0ac and 0x101dd2ba. Model: 0x101e8705. Both act on a car that is
-            // already drifting away slowly.
-            let (bias, bounce) = if prop.is_some_and(|id| world.solid_boxes.contains(&id)) {
+            // Pole: 0x101dd152 and 0x101dd2ba. Box: 0x101e51ac. Model: 0x101e8705. All act on a
+            // car that is already drifting away slowly.
+            let (bias, bounce) = if prop.is_some_and(|id| world.solid_poles.contains(&id)) {
                 (0.4, 1.5)
+            } else if prop.is_some_and(|id| world.solid_boxes.contains(&id)) {
+                (0.4, 1.2)
             } else {
                 (0.15, 1.2)
             };
@@ -4832,15 +4839,21 @@ pub(crate) fn resolve_vehicle_contact(
 
     let vel_a_pt = contact_velocity(a, p_contact);
     let vel_b_pt = contact_velocity(b, p_contact);
-    let sep_vel = (vel_b_pt - vel_a_pt).dot(n);
+    let parting = (vel_b_pt - vel_a_pt).dot(n);
+    // 0x101e16bc..0x101e182b: two cars that touch push each other away a little, even parting.
+    let sep_vel = if parting - 0.4 < -0.05 {
+        parting - 0.4
+    } else {
+        -0.3
+    };
 
     let mut contact = VehicleContact::default();
 
-    if sep_vel < 0.0 {
+    {
         let dw_a = angular_response(a, r_vec_a, n);
         let dw_b = angular_response(b, r_vec_b, n);
-        contact.impact = -sep_vel;
-        contact.rammed = pass == 0;
+        contact.impact = (-parting).max(0.);
+        contact.rammed = pass == 0 && parting < 0.;
         // 0x100a1ded..0x100a21d0 uses full arms in the paired denominator.
         // Only the static denominator and the applied kicks use 1.48 m.
         let fixed = inv_a == 0. || inv_b == 0.;
@@ -5007,7 +5020,7 @@ mod tests {
                 z > 0.832
             );
         }
-        for (speed, pass, audible) in [(3.125, 0, false), (3.13, 0, true), (25., 1, false)] {
+        for (speed, pass, audible) in [(2.72, 0, false), (2.73, 0, true), (25., 1, false)] {
             let mut a = car.clone();
             a.velocity.z = speed;
             let mut b = car.clone();

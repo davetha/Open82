@@ -370,6 +370,15 @@ impl AimNavMesh {
         })
     }
 
+    /// The triangles that may lie over or under a place on the map.
+    pub fn tris_near(&self, x: f32, z: f32) -> impl Iterator<Item = usize> {
+        let cell = (!self.grid.is_empty()).then(|| {
+            let (cx, cz) = self.grid.cell_for_pos(x, z);
+            self.grid.buckets[cz * self.grid.cols + cx].iter()
+        });
+        cell.into_iter().flatten().map(|&i| i as usize)
+    }
+
     /// Finds the nearest navigation triangle to `pos`, preferring triangles on the
     /// matching Y layer so multi-level tunnels/bridges (`m01`, `m04`, `m09`) resolve
     /// to the vehicle's actual floor rather than an overhead or subterranean layer.

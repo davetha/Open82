@@ -7765,7 +7765,7 @@ impl SimSession {
                 description: self.world.description.clone(),
                 control_mode: self.player_control,
                 vehicle_name: v.spec.name.clone(),
-                speed_mph: v.speed_mph(),
+                speed_mph: v.shown_mph(),
                 rpm: v.rpm,
                 gear: v.gear,
                 engine_running: v.engine_running,
@@ -12603,7 +12603,8 @@ mod tests {
     #[test]
     #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave39_pair_overlap_escalation_imported_wheels_and_low_hp_fallback() {
-        // P2: pass two adds 2.9 m/s to each body in opposite directions.
+        // P2: pass two adds 2.9 m/s to each body in opposite directions, and the push of any
+        // touch (0.4 m/s, 1.6 times, 1.4 times on this pass) comes on top.
         let spec = VehiclePhysicsSpec::fallback_muscle();
         let mut a = VehicleState::spawn(
             1,
@@ -12631,8 +12632,8 @@ mod tests {
         assert!(res.is_some(), "P2: overlapping cars must resolve");
         let rel_sep_speed = (a.velocity - b.velocity).length();
         assert!(
-            (rel_sep_speed - 5.8).abs() < 0.05,
-            "P2: pass 2 must add 5.8 m/s relative separation velocity, got {rel_sep_speed:.2}"
+            (rel_sep_speed - 6.696).abs() < 0.01,
+            "P2: pass 2 must add 6.696 m/s relative separation velocity, got {rel_sep_speed:.2}"
         );
 
         // P3: imported flags must not introduce a water penalty on dry land.
@@ -13611,7 +13612,7 @@ mod tests {
         let spec = VehiclePhysicsSpec::fallback_muscle();
 
         // 0x101d6053 re-enters the sweep with the incremented pass number.
-        for (iter, expected) in [(0, 0.0f32), (1, 3.2), (2, 5.8), (3, 9.4)] {
+        for (iter, expected) in [(0, 0.64f32), (1, 3.968), (2, 6.696), (3, 10.424)] {
             let mut a = VehicleState::spawn(
                 1,
                 0,
@@ -13922,7 +13923,7 @@ mod tests {
         a.spec.bbox_center.x = 1.0;
         assert!(resolve_vehicle_pair(&mut a, &mut b).is_some());
         assert!(resolve_vehicle_pair_with_iter(&mut a, &mut b, 1).is_none());
-        assert_eq!(a.velocity, Vec3::ZERO);
+        assert!((a.velocity - Vec3::NEG_X * 0.32).length() < 1e-5);
         sim.vehicles = vec![car(1, 100.0), car(2, 101.5), car(3, 103.0)];
         sim.resolve_vehicle_collisions(FIXED_DT);
         let [left, middle, right] = sim.vehicles.as_slice() else {
@@ -13954,7 +13955,7 @@ mod tests {
         let (impact, damage_a, damage_b) =
             resolve_vehicle_pair_with_iter(&mut a, &mut b, 2).unwrap();
         assert_eq!((impact, damage_a, damage_b), (30.0, 0.0, 0.0));
-        assert!((b.velocity.x - a.velocity.x - (30.0 * (1.6 * 1.4 - 1.0) + 5.8)).abs() < 0.001);
+        assert!((b.velocity.x - a.velocity.x - (30.4 * 1.6 * 1.4 - 30.0 + 5.8)).abs() < 0.001);
 
         for (level, x, z, id, friction, rr, audio) in [
             ("m02", 2040.0, 2040.0, "RF", 1.9, 0.20, "Packed-Dirt"),
@@ -14505,14 +14506,15 @@ Springs = 0
         let momentum = bus.spec.mass_kg * bus.velocity.z;
         let (impact, da, db) = resolve_vehicle_pair(&mut bus, &mut small).unwrap();
         assert_eq!(impact, 25.0);
-        assert!((small.velocity.z - bus.velocity.z - 15.0).abs() < 0.001);
+        // 0x101e16d1 counts 0.4 m/s more than the cars close in with.
+        assert!((small.velocity.z - bus.velocity.z - 15.64).abs() < 0.001);
         assert!(
             (bus.velocity.z * bus.spec.mass_kg + small.velocity.z * small.spec.mass_kg - momentum)
                 .abs()
                 < 0.1
         );
         assert!(bus.velocity.z > 20.0 && small.velocity.z > 35.0);
-        assert!((da + db - 4000.0).abs() < 0.01);
+        assert!((da + db - 4194.05).abs() < 0.01);
         assert!((db / da - 25000.0 / 3200.0).abs() < 0.001);
 
         let mut ram = car(1, 0.0, 3200.0);
@@ -14520,7 +14522,7 @@ Springs = 0
         ram.velocity.z = 25.0;
         let mut other = car(2, 5.0, 3200.0);
         let (_, da, db) = resolve_vehicle_pair(&mut ram, &mut other).unwrap();
-        assert!((da - 400.0).abs() < 0.01 && (db - 6000.0).abs() < 0.01);
+        assert!((da - 419.4).abs() < 0.01 && (db - 6291.07).abs() < 0.01);
         for (z, pass, dt, expected) in [
             (5.0, 0, FIXED_DT, 130.0),
             (5.0, 0, FIXED_DT * 2.0, 260.0),

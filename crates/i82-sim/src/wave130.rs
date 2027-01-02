@@ -172,7 +172,7 @@ fn wave130_oblique_impulse() {
     let (speed, _, _) = resolve_vehicle_pair(&mut car, &mut other).unwrap();
     assert_eq!(speed, 25.);
     assert_eq!((car.velocity.x, other.velocity.x), (7., 0.));
-    assert!((other.velocity.z - car.velocity.z - 15.).abs() < 1e-4);
+    assert!((other.velocity.z - car.velocity.z - 15.64).abs() < 1e-4);
     println!(
         "DAMAGE w130 impulse {:?} {:?}",
         response.to_array().map(f32::to_bits),

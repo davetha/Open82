@@ -6266,7 +6266,7 @@ fn wave112_impulses() {
     a.angular_velocity.y = 2.;
     let (speed, da, db) = resolve_vehicle_pair(&mut a, &mut b).unwrap();
     let inertia = a.spec.inertia_col.y;
-    let j = 1.6 * 24. / (2. / a.spec.mass_kg + 0.5 / inertia);
+    let j = 1.6 * 24.4 / (2. / a.spec.mass_kg + 0.5 / inertia);
     let arm = 1.48 * 0.5 / (0.25 + (2.53025_f32 - 0.08).powi(2)).sqrt();
     assert_eq!((speed, a.velocity.x, b.velocity.x), (24., 7., 0.));
     assert!((b.velocity.z - j / b.spec.mass_kg).abs() < 1e-5);

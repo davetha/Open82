@@ -594,3 +594,35 @@ fn wave334_a_bullet_stops_at_the_nearest_person_and_only_others_feel_the_blast()
     assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), [9, 8]);
     assert!(hits[0].1 == 10. && hits[1].1 < 10.);
 }
+
+/// The nav mesh of m03 lies up to nine metres under the ground at both bases.
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave335_bots_find_their_way_over_a_sunken_nav_mesh() {
+    let sim = crate::tests::load_test_session_mode("m03", GameMode::KillFest, false).unwrap();
+    let world = &sim.world;
+    for (x, z, tri) in [
+        (526.403_7, 1232.199_3, 6314),
+        (519.960_02, 1124.031_4, 5963),
+        (530.435_97, 1157.985_4, 6084),
+    ] {
+        let at = Vec3::new(x, 10.4, z);
+        assert_eq!(crate::ai::nav_triangle(world, at, None), Some(tri));
+    }
+    let goal = Vec3::new(1280.255_4, 12.5, 655.582_5);
+    for (x, z) in [
+        (471.111, 1127.111),
+        (478.222, 1112.889),
+        (520.889, 1224.889),
+    ] {
+        let mut bot = sim.vehicles[1].clone();
+        bot.position = Vec3::new(x, 10.4, z);
+        bot.velocity = Vec3::ZERO;
+        bot.speed_mps = 0.;
+        bot.bot_tactic = None;
+        bot.bot_path_timer = 0.;
+        crate::ai::refresh_bot_nav_path(&mut bot, Some(goal), false, world, FIXED_DT);
+        let next = bot.bot_path[0] - bot.position;
+        assert!(next.with_y(0.).length() > 3., "{next}");
+    }
+}

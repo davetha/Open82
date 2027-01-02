@@ -2782,6 +2782,7 @@ impl ProjectileWorld<'_> {
         // 0x10133861 and 0x100ebec7 store the rotated face normal
         // at hit +0x24. 0x1019eff1 and 0x101c4108 forward it unchanged.
         if let Some((id, normal)) = prop {
+            world.prop_contacts.insert(id, position);
             world.damage_direct_prop(id, shot.class.contact_damage(shot.damage), normal, events);
         }
         if shot.splash_radius > 0. {
@@ -3164,6 +3165,7 @@ pub(crate) fn step_with_decoys(
                     && let ProjectileWorld::Live { world, mission, .. } = &mut environment
                 {
                     if let Some((id, normal)) = prop {
+                        world.prop_contacts.insert(id, end_point);
                         world.damage_direct_prop(id, proj.damage, normal, events);
                     } else if let Some(rt) = mission {
                         rt.hit_artillery(world, proj, end_point, events);

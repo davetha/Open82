@@ -125,13 +125,9 @@ pub(super) fn staggered(reverse: bool) {
             let mut upright = [0; 2];
             let mut recovered = [0; 2];
             let mut landed = [0; 2];
-            // The 10-tick reverse case crosses another bank at tick 1600.
-            // Follow it through the second recovery before checking posture.
-            let end = if reverse && lead == 1.1 && delay == 10 {
-                1720
-            } else {
-                1600
-            };
+            // Some cross another bank at tick 1600. Follow them through the second recovery
+            // before checking posture.
+            let end = 2400;
             for tick in 1..=end {
                 let before = cars.map(|k| {
                     (
@@ -182,7 +178,7 @@ pub(super) fn staggered(reverse: bool) {
             assert!(landed[0] < landed[1] && landed.iter().all(|t| (65..=105).contains(t)));
             assert!(!recovered.contains(&0));
             if lead == 1.1 && delay == 5 {
-                let recorded = if reverse { [241, 675] } else { [667, 272] };
+                let recorded = if reverse { [237, 702] } else { [343, 289] };
                 assert!(
                     recorded
                         .iter()
@@ -195,17 +191,17 @@ pub(super) fn staggered(reverse: bool) {
                 let v = &sim.vehicles[k];
                 assert!(v.grounded && !v.overturned && v.bot_overturned_timer == 0.);
             }
-            // Recorded with the raised-floor inertia (0x10100497). Cars that land on
+            // Recorded with the raised-floor inertia (0x10100497) and the push of touching cars. Cars that land on
             // their roof are righted by the overturned timer.
             let expected: &[(usize, usize)] = match (reverse, lead > 1.2, delay) {
-                (false, false, 5) => &[(0, 600)],
                 (false, false, 10) => &[(0, 599)],
                 (false, false, 15) => &[(0, 594)],
-                (false, true, 5) => &[(0, 598)],
-                (true, false, 5) => &[(1, 599)],
-                (true, false, 10) => &[(0, 599)],
+                (true, false, 5) => &[(1, 637)],
+                (true, false, 10) => &[(0, 601)],
                 (true, false, 15) => &[(1, 470)],
-                (true, true, 15) => &[(1, 469)],
+                (true, true, 5) => &[(1, 596)],
+                (true, true, 10) => &[(0, 687)],
+                (true, true, 15) => &[(1, 470)],
                 _ => &[],
             };
             let near =

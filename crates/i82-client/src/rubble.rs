@@ -49,8 +49,8 @@ fn swing(seed: &mut u32) -> f32 {
 const FALL_SPEED: f32 = 19.6 * 0.8;
 
 impl Rubble {
-    /// `hit` is the side the blow came from, in the object's own space.
-    pub fn new(positions: &[[f32; 3]], hit: Vec3, mut seed: u32) -> Self {
+    /// Both in the object's own space: `hit` is the side the blow came from, `at` the place, if known.
+    pub fn new(positions: &[[f32; 3]], hit: Vec3, at: Option<Vec3>, mut seed: u32) -> Self {
         // Faces have their own copies of a shared corner, which must stay together.
         let mut known: HashMap<[i32; 3], u32> = HashMap::new();
         let mut corners = Vec::new();
@@ -84,7 +84,7 @@ impl Rubble {
         };
         if long {
             // 0x10181f80: it starts to give way at the corner that was hit.
-            let first = place(middle + hit * size);
+            let first = place(at.unwrap_or(middle + hit * size));
             for (i, field) in fields.iter_mut().enumerate() {
                 let away = (i % 2).abs_diff(first % 2) + (i / 2).abs_diff(first / 2);
                 field.start = away as f32 / 4.0 * 3.0;
@@ -166,6 +166,7 @@ pub fn crumble(
     meshes: &Assets<Mesh>,
     part: (Entity, &Handle<Mesh>),
     hit: Vec3,
+    at: Option<Vec3>,
     drop: Vec3,
     seed: u32,
 ) {
@@ -180,7 +181,7 @@ pub fn crumble(
     commands.entity(entity).insert((
         Rubble {
             drop,
-            ..Rubble::new(positions, hit, seed)
+            ..Rubble::new(positions, hit, at, seed)
         },
         NoFrustumCulling,
     ));
@@ -238,7 +239,7 @@ mod tests {
     #[test]
     fn wave280_a_destroyed_fence_sinks_into_a_black_heap() {
         let before = fence(12.0, 4.0);
-        let mut heap = Rubble::new(&before, Vec3::NEG_Z, 5);
+        let mut heap = Rubble::new(&before, Vec3::NEG_Z, None, 5);
         let mut last = heap.positions();
         for _ in 0..(SETTLED * 60.0) as usize {
             heap.step(1.0 / 60.0);
@@ -259,7 +260,7 @@ mod tests {
 
     #[test]
     fn a_part_that_hung_in_the_air_comes_down_to_the_ground_and_stays() {
-        let mut heap = Rubble::new(&fence(2.0, 1.0), Vec3::X, 5);
+        let mut heap = Rubble::new(&fence(2.0, 1.0), Vec3::X, None, 5);
         heap.drop = Vec3::NEG_Y * 4.5;
         heap.step(0.1);
         assert!((heap.fallen().y + 1.568).abs() < 1e-3);
@@ -269,11 +270,19 @@ mod tests {
 
     #[test]
     fn wave280_a_long_object_gives_way_where_it_was_hit_first() {
-        let mut heap = Rubble::new(&fence(12.0, 4.0), Vec3::NEG_Z, 5);
+        let mut heap = Rubble::new(&fence(12.0, 4.0), Vec3::NEG_Z, None, 5);
         for _ in 0..30 {
             heap.step(1.0 / 60.0);
         }
         let now = heap.positions();
         assert!(now[2][1] < 4.0 && now[now.len() - 1][1] == 4.0);
+        // The same side, but shot at the far end.
+        let far = Some(Vec3::new(0.0, 2.0, 12.0));
+        let mut heap = Rubble::new(&fence(12.0, 4.0), Vec3::NEG_Z, far, 5);
+        for _ in 0..30 {
+            heap.step(1.0 / 60.0);
+        }
+        let now = heap.positions();
+        assert!(now[2][1] == 4.0 && now[now.len() - 1][1] < 4.0);
     }
 }

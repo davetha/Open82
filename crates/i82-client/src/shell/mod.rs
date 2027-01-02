@@ -5150,7 +5150,8 @@ fn build_arena_result_rows(session: &i82_sim::SimSession) -> Vec<ArenaResultRow>
             let score = || ("SCORE", s.score.to_string());
             // Scored has no NET column, so here as in its own line in play (0x100451e0).
             let kills = match mr.mode {
-                GameMode::Scored => net_kills,
+                // So has Trout: its own kills cell can fall below zero.
+                GameMode::Scored | GameMode::CaptureTheTrout => net_kills,
                 _ => s.kills as i32,
             };
             let fights = [

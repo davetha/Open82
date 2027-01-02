@@ -467,7 +467,11 @@ pub(super) fn refresh_bot_nav_path(
     let reached = bot
         .bot_path
         .iter()
-        .take_while(|wp| wp.distance_squared(bot.position) < lookahead * lookahead)
+        .take_while(|wp| {
+            // The mesh may lie metres under the ground, where a bot can never touch it.
+            let way = **wp - bot.position;
+            way.with_y(0.).length_squared() < lookahead * lookahead && way.y.abs() < 10.
+        })
         .count()
         .min(bot.bot_path.len().saturating_sub(1));
     bot.bot_path.drain(..reached);
@@ -1663,11 +1667,11 @@ pub(crate) fn nav_triangle(world: &SimWorld, pos: Vec3, previous: Option<usize>)
     if contains(&seed) {
         return Some(seed);
     }
-    nav.tris[seed]
-        .edges
-        .iter()
-        .filter_map(|e| usize::try_from(e.neighbor_tri).ok())
-        .find(contains)
+    // 0x10017a20 goes by X and Z alone: the mesh of m03 lies metres under the ground.
+    let gap = |i: usize| (nav.tris[i].centroid[1] - pos.y).abs();
+    nav.tris_near(pos.x, pos.z)
+        .filter(contains)
+        .min_by(|&a, &b| gap(a).total_cmp(&gap(b)))
 }
 
 // The reachable stack for these records is a base tactic, one of the

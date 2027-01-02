@@ -871,6 +871,7 @@ fn score_ticker_rows(text: &str, max_w: f32, metrics: &BitmapFontMetrics) -> Vec
 fn rasterize_objective(
     text: &str,
     max_w: f32,
+    centred: bool,
     metrics: &BitmapFontMetrics,
     atlas_rgba: &[u8],
 ) -> Option<(Image, f32, f32)> {
@@ -892,9 +893,14 @@ fn rasterize_objective(
     let mut buf = vec![0u8; out_w * out_h * 4];
     for (row, line) in lines.iter().enumerate() {
         let start = row * PITCH * out_w * 4;
+        let spare = widest - measure_retail_font_run(line, metrics);
         blit_retail_font_run(
             line,
-            1.0,
+            if centred {
+                1.0 + (spare * 0.5).round()
+            } else {
+                1.0
+            },
             out_w,
             LINE_H,
             &mut buf[start..start + LINE_H * out_w * 4],
@@ -996,7 +1002,8 @@ fn sync_map_screen(
                 if !texts.contains_key(&key)
                     && let Some(metrics) = art.bitmap_font_metrics.as_ref()
                     && let Some(atlas) = art.bitmap_font_rgba.as_deref()
-                    && let Some((image, w, h)) = rasterize_objective(text, max_w, metrics, atlas)
+                    && let Some((image, w, h)) =
+                        rasterize_objective(text, max_w, false, metrics, atlas)
                 {
                     texts.insert(key.clone(), (images.add(image), w, h));
                 }
@@ -3744,7 +3751,11 @@ fn sync_retail_bitmap_hud_system(
         let images = images.as_deref_mut()?;
         let metrics = art.bitmap_font_metrics.as_ref()?;
         let atlas = art.bitmap_font_rgba.as_deref()?;
-        let (img, w, h) = if tabular {
+        let (img, w, h) = if trimmed.contains('\n') {
+            let (mut img, w, h) = rasterize_objective(trimmed, f32::MAX, true, metrics, atlas)?;
+            img.sampler = bevy::image::ImageSampler::nearest();
+            (img, w, h)
+        } else if tabular {
             rasterize_retail_font_tabular_line(line, metrics, atlas)?
         } else {
             rasterize_retail_font_line(trimmed, metrics, atlas)?
@@ -3823,6 +3834,12 @@ fn sync_retail_bitmap_hud_system(
         (Some(text), Some(metrics)) => score_ticker_rows(text, strip / SCORE_TICKER_SCALE, metrics),
         _ => Vec::new(),
     };
+    // A long line would run into the weapon list.
+    if let (Some((text, _)), Some(metrics)) = (&mut feed_top_val, &art.bitmap_font_metrics)
+        && measure_retail_font_run(text, metrics) > strip
+    {
+        *text = wrap_retail_font(text, strip, metrics).join("\n");
+    }
     for (kind, mut img_node, mut node) in &mut banner_img_q {
         let (raw, tint, scale) = match kind {
             HudBitmapBanner::FeedTop => (
@@ -5202,7 +5219,8 @@ fn update_driving_hud_images_and_radar(
         (speed_int / 10) % 10,
         speed_int % 10,
     ];
-    let rpm_hundreds = ((snap.rpm / 100.0).round().clamp(0.0, 99.0)) as usize;
+    // 0x1014174b: whole revolutions, of which the last two digits are dropped.
+    let rpm_hundreds = snap.rpm.round().clamp(0.0, 9999.0) as usize / 100;
     let tach_digits = [(rpm_hundreds / 10) % 10, rpm_hundreds % 10];
 
     let hud_warnings_active = !snap.destroyed && !snap.respawn_pending;
