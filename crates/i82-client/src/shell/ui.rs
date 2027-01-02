@@ -5513,7 +5513,7 @@ const PAINT_HELP: [&str; 5] = [
 ];
 
 /// Menu pictures on the disc that no screen of the game shows.
-pub const LOST_ART: [(&str, &str); 22] = [
+pub const LOST_ART: [(&str, &str); 23] = [
     ("svcpcr01.rim", "A garage snapshot of a dark car"),
     ("wonplten.rim", "Plate for WON.net, the online service"),
     ("wonpltde.rim", "The same plate in German"),
@@ -5536,6 +5536,7 @@ pub const LOST_ART: [(&str, &str); 22] = [
     ("cftint04.rim", "Garage: four places inside a car"),
     ("smpsvlst.rim", "Multiplayer: table for the server list"),
     ("ssl5bx13.rim", "Multiplayer: list of lobbies"),
+    ("genbdy_5.tga", "A buzzsaw weapon that was cut"),
 ];
 
 fn render_lost_art(

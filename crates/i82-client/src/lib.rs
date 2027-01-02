@@ -2026,6 +2026,7 @@ impl VfxAssets {
                 unlit: true,
                 double_sided: true,
                 cull_mode: None,
+                depth_bias: GROUND_MARK_BIAS,
                 ..default()
             })
         });
@@ -2233,6 +2234,7 @@ impl VfxAssets {
                 unlit: true,
                 double_sided: true,
                 cull_mode: None,
+                depth_bias: GROUND_MARK_BIAS,
                 ..default()
             }),
             brass_mat: materials.add(StandardMaterial {
@@ -10194,9 +10196,10 @@ fn sim_light_sources(
     // A flame thrower's jet is no projectile.
     for (jet, position) in sim.flame_cores().enumerate() {
         out.push(DynamicLightSource {
-            position,
+            // Higher and weaker, or the sand right under the jet turns white.
+            position: position + Vec3::Y * 0.5,
             color: fire,
-            intensity: 500_000.0 * fire_flicker(jet as u32, now * 2.0),
+            intensity: 150_000.0 * fire_flicker(jet as u32, now * 2.0),
             range: 12.0,
         });
     }
@@ -12659,6 +12662,9 @@ pub fn sync_remote_pedestrians_system(
     }
 }
 
+/// Draws marks on the ground before the smoke above them, whatever was spawned first.
+const GROUND_MARK_BIAS: f32 = -500.0;
+
 /// Retail's 90 degree view (`0x100c2948`) on its 4:3 screen. Wider windows show more at the sides.
 const RETAIL_VERTICAL_FOV: f32 = 1.287_002_2;
 
@@ -12685,6 +12691,15 @@ pub fn resolve_camera_fov_rad_for_aspect(
         return (2.0 * ((h_rad * 0.5).tan() / aspect).atan()).clamp(0.1, 2.6);
     }
     RETAIL_VERTICAL_FOV
+}
+
+/// Films are framed for 4:3: a phone held upright sees at least 55 degrees across, up to 95 down.
+fn film_fov_on_tall_window(vertical: f32, aspect: f32) -> f32 {
+    if !(0.1..1.0).contains(&aspect) {
+        return vertical;
+    }
+    let wide = 2.0 * ((27.5_f32.to_radians()).tan() / aspect).atan();
+    vertical.max(wide.min(95.0_f32.to_radians()))
 }
 
 /// The track picked in the menu's soundtrack list plays there instead of the level's own music.
@@ -12730,21 +12745,20 @@ pub fn camera_controller_system(
     let in_interior = active_sim.as_ref().is_some_and(|s| {
         s.cam_mode == CameraMode::Interior && s.session.player_control != ControlMode::OnFoot
     });
-    let mission_fov_degrees = active_sim.as_ref().and_then(|s| {
-        if s.cam_mode == CameraMode::FreeCam {
-            None
-        } else {
-            s.session
-                .mission_runtime
-                .as_ref()
-                .filter(|rt| rt.is_scripted_camera_active())
-                .and_then(|rt| rt.presentation.camera_fov_degrees)
-        }
-    });
+    let film = active_sim
+        .as_ref()
+        .filter(|s| s.cam_mode != CameraMode::FreeCam)
+        .and_then(|s| s.session.mission_runtime.as_ref())
+        .filter(|rt| rt.is_scripted_camera_active());
+    let scripted_film = film.is_some();
+    let mission_fov_degrees = film.and_then(|rt| rt.presentation.camera_fov_degrees);
     if let Projection::Perspective(ref mut persp) = *proj {
         let target_near = if in_interior { 0.05_f32 } else { 0.2_f32 };
         let mut target_fov =
             resolve_camera_fov_rad_for_aspect(mission_fov_degrees, persp.aspect_ratio);
+        if scripted_film && mission_fov_degrees.is_none() {
+            target_fov = film_fov_on_tall_window(target_fov, persp.aspect_ratio);
+        }
         if in_interior && mission_fov_degrees.is_none() {
             let widen = i82_ui::cockpit_widening(persp.aspect_ratio);
             target_fov = 2.0 * ((target_fov * 0.5).tan() * widen).atan();
@@ -12935,7 +12949,7 @@ pub fn camera_controller_system(
 #[derive(Resource, Default)]
 pub struct RoofFade(f32);
 
-/// Window glass throws no black shadow.
+/// Window glass, flames and beams throw no black shadow.
 fn glass_casts_no_shadow_system(
     mut commands: Commands,
     materials: Res<Assets<StandardMaterial>>,
@@ -12948,7 +12962,12 @@ fn glass_casts_no_shadow_system(
     >,
 ) {
     for (entity, material) in &added {
-        if (materials.get(&material.0)).is_some_and(|m| m.alpha_mode == AlphaMode::Blend) {
+        if (materials.get(&material.0)).is_some_and(|m| {
+            matches!(
+                m.alpha_mode,
+                AlphaMode::Blend | AlphaMode::Add | AlphaMode::Premultiplied
+            )
+        }) {
             commands
                 .entity(entity)
                 .try_insert(bevy::light::NotShadowCaster);
@@ -22348,6 +22367,12 @@ Vehicle_Data {
         let aspect = 16.0_f32 / 9.0;
         let expected_v = 2.0 * ((90.0_f32.to_radians() * 0.5).tan() / aspect).atan();
         assert!((resolve_camera_fov_rad_for_aspect(Some(90.0), aspect) - expected_v).abs() < 1e-5);
+        assert_eq!(
+            film_fov_on_tall_window(RETAIL_VERTICAL_FOV, aspect),
+            RETAIL_VERTICAL_FOV
+        );
+        let tall = film_fov_on_tall_window(RETAIL_VERTICAL_FOV, 390.0 / 844.0);
+        assert!((tall - 95.0_f32.to_radians()).abs() < 1e-5);
         // Non-positive or NaN horizontal FOV falls back to safe default projection.
         assert!(
             (resolve_camera_fov_rad_for_aspect(Some(-10.0), aspect) - RETAIL_VERTICAL_FOV).abs()

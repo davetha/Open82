@@ -82,8 +82,15 @@ impl UndergroundLightingConfig {
             ceiling_y - 6.0
         };
 
-        let surface_ambient_color =
-            Color::srgb_u8(light.color_rgb[0], light.color_rgb[1], light.color_rgb[2]);
+        // The same holds for the light's colour: undoing the curve there made m12 deep orange.
+        let light_color = |[r, g, b]: [u8; 3]| {
+            if hdr_mode {
+                Color::srgb_u8(r, g, b)
+            } else {
+                Color::linear_rgb(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0)
+            }
+        };
+        let surface_ambient_color = light_color(light.color_rgb);
         // Classic lights like the original: picture * (ambient + diffuse * (N·L)²), both limited
         // to 0..1 (0x10117510). Old pictures of m10's sand (136-154 of 175) fit this as it is,
         // without undoing the monitor curve.
@@ -109,11 +116,7 @@ impl UndergroundLightingConfig {
         let (sf_min, sf_max, _) = crate::effective_fog_range(&msa.world, cfg);
         let surface_fog_range = (sf_min, sf_max);
 
-        let underground_ambient_color = Color::srgb_u8(
-            ug_light.color_rgb[0],
-            ug_light.color_rgb[1],
-            ug_light.color_rgb[2],
-        );
+        let underground_ambient_color = light_color(ug_light.color_rgb);
         // Retail R8: obey Underground_Light_Ambiant / Diffuse (m08 = 0.0/0.0 pitch black tunnels)
         let underground_ambient_brightness = if hdr_mode {
             (ug_light.ambient * 1600.0).clamp(110.0, 500.0)
