@@ -379,6 +379,30 @@ impl AimNavMesh {
         cell.into_iter().flatten().map(|&i| i as usize)
     }
 
+    /// The triangle above or below `pos`, as at `0x10017a20`, else the nearest one. The mesh of
+    /// m03 lies metres under the ground, where the nearest in space is uphill and behind.
+    fn tri_under(&self, pos: [f32; 3]) -> Option<usize> {
+        const GAP: f32 = 10.0;
+        let gap = |i: usize| {
+            let [a, b, c] = self.tris[i].verts.map(|v| self.vertices[v as usize]);
+            let side = |p: [f32; 3], q: [f32; 3]| {
+                (q[0] - p[0]) * (pos[2] - p[2]) - (q[2] - p[2]) * (pos[0] - p[0])
+            };
+            let (wa, wb, wc) = (side(b, c), side(c, a), side(a, b));
+            let all = wa + wb + wc;
+            let inside =
+                (wa >= 0.0 && wb >= 0.0 && wc >= 0.0) || (wa <= 0.0 && wb <= 0.0 && wc <= 0.0);
+            (inside && all != 0.0)
+                .then(|| ((wa * a[1] + wb * b[1] + wc * c[1]) / all - pos[1]).abs())
+        };
+        self.tris_near(pos[0], pos[2])
+            .filter_map(|i| Some((i, gap(i)?)))
+            .filter(|&(_, gap)| gap < GAP)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+            .or_else(|| self.find_nearest_tri(pos))
+    }
+
     /// Finds the nearest navigation triangle to `pos`, preferring triangles on the
     /// matching Y layer so multi-level tunnels/bridges (`m01`, `m04`, `m09`) resolve
     /// to the vehicle's actual floor rather than an overhead or subterranean layer.
@@ -480,10 +504,10 @@ impl AimNavMesh {
         goal: [f32; 3],
         max_expansions: usize,
     ) -> Vec<[f32; 3]> {
-        let Some(start_tri) = self.find_nearest_tri(start) else {
+        let Some(start_tri) = self.tri_under(start) else {
             return Vec::new();
         };
-        let Some(goal_tri) = self.find_nearest_tri(goal) else {
+        let Some(goal_tri) = self.tri_under(goal) else {
             return Vec::new();
         };
 

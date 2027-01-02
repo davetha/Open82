@@ -15,7 +15,13 @@ const CAR_RANGE: f32 = 150.;
 pub(crate) struct BotOnFoot {
     pub(crate) id: u32,
     pub(crate) ped: PedestrianState,
+    /// Where they last got somewhere, and how long ago.
+    pub(crate) rest: (Vec3, f32),
 }
+
+/// Somebody who fell into a canyon finds no car and no way out. After this long without a step
+/// they give up and start again, which is Open82's own rule.
+const GIVES_UP: f32 = 45.;
 
 impl BotOnFoot {
     pub(crate) fn leave(car: &mut VehicleState, world: &SimWorld, thrown: bool) -> Option<Self> {
@@ -23,7 +29,12 @@ impl BotOnFoot {
         ped.driver_team = Some(car.team);
         car.occupied = false;
         car.driver_lost = true;
-        Some(Self { id: car.id, ped })
+        let rest = (ped.position, 0.);
+        Some(Self {
+            id: car.id,
+            ped,
+            rest,
+        })
     }
 
     pub(crate) fn alive(&self) -> bool {
@@ -83,6 +94,16 @@ impl SimSession {
                 continue;
             }
             if self.mode_runtime.match_over {
+                continue;
+            }
+            let bot = &mut bots[i];
+            if bot.rest.0.distance(bot.ped.position) > 4. || bot.ped.handgun_cooldown > 0. {
+                bot.rest = (bot.ped.position, 0.);
+            }
+            bot.rest.1 += dt;
+            if bot.rest.1 > GIVES_UP {
+                bot.ped.health = 0.;
+                bot.ped.collapse();
                 continue;
             }
             let car = self.nearest_usable_car(bots[i].id, bots[i].ped.position);

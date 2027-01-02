@@ -698,3 +698,61 @@ fn wave338_a_slow_car_pushes_a_walker_along() {
     let pushed = ped.velocity.length();
     assert!((3.3..3.7).contains(&pushed) && ped.grounded, "{pushed}");
 }
+
+/// A driver in a canyon, with no car near and nobody to shoot at, starts again after a while.
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave339_a_stranded_driver_gives_up() {
+    let (mut sim, vi) = bot_on_its_roof();
+    sim.step(FIXED_DT, &PlayerCommand::default());
+    sim.step(FIXED_DT, &PlayerCommand::default());
+    for car in &mut sim.vehicles {
+        car.internal_damage.transmission = 1.;
+    }
+    sim.vehicles[0].mission_hidden = true;
+    sim.vehicles[0].occupied = false;
+    assert!(sim.bots_on_foot[0].alive());
+    let seconds = (1..=80 * 60)
+        .find(|_| {
+            sim.step(FIXED_DT, &PlayerCommand::default());
+            sim.vehicles[vi].occupied
+        })
+        .map(|ticks| ticks / 80);
+    assert!(seconds.is_some_and(|s| s >= 45), "{seconds:?}");
+}
+
+/// A dead walker still belongs to the team, so its trout stays at the base (0x10031760), and
+/// what they carried falls where they lie.
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave339_a_trout_stays_home_while_its_only_owner_lies_dead_on_foot() {
+    use crate::modes::{FootActor, ModeRuntime};
+    let sim = crate::tests::load_test_session_mode("m10", GameMode::CaptureTheTrout, false);
+    let sim = sim.unwrap();
+    let mut cars = vec![sim.vehicles[0].clone()];
+    (cars[0].team, cars[0].occupied) = (0, false);
+    let zones = &sim.world.trout_zones;
+    let (own, theirs) = (zones[0].team, zones[1].team);
+    let mut ctt = ModeRuntime::new(GameMode::CaptureTheTrout, &sim.world, &cars);
+    let body = Vec3::new(50., 3., 60.);
+    for trout in &mut ctt.trouts {
+        trout.at_home = trout.team == own;
+        if trout.team == theirs {
+            trout.carrier_vehicle_id = Some(cars[0].id);
+        }
+    }
+    let dead = FootActor {
+        id: cars[0].id,
+        team: own,
+        position: body,
+        alive: false,
+    };
+    let mut events = vec![];
+    for _ in 0..80 * 6 {
+        ctt.step_with_pedestrians(FIXED_DT, &sim.world, &mut cars, &[dead], None, &mut events);
+    }
+    let of = |team| ctt.trouts.iter().find(|t| t.team == team).unwrap();
+    assert!(of(own).at_home);
+    assert!(of(theirs).carrier_vehicle_id.is_none());
+    assert!((of(theirs).position - body).with_y(0.).length() < 1.);
+}

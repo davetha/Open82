@@ -431,6 +431,7 @@ pub(crate) struct FootActor {
     pub id: u32,
     pub team: i32,
     pub position: Vec3,
+    pub alive: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -470,7 +471,7 @@ pub(crate) const FOOT_MOUNT: f32 = 3.55;
 
 impl Actor<'_> {
     fn active(self) -> bool {
-        self.foot.is_some() || (self.car.occupied && self.car.is_active())
+        (self.foot).map_or(self.car.occupied && self.car.is_active(), |p| p.alive)
     }
 
     fn team(self) -> i32 {

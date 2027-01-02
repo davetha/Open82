@@ -66,6 +66,7 @@ fn wave145_messages() {
         id: 2,
         team: 2,
         position: Vec3::ZERO,
+        alive: true,
     };
     let mut events = vec![];
     assert_eq!(

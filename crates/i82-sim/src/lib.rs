@@ -4226,6 +4226,7 @@ impl SimSession {
                 id: car.id,
                 team: self.pedestrian.driver_team.unwrap_or(car.team),
                 position: self.pedestrian.position,
+                alive: self.pedestrian.health > 0.,
             });
         }
         feet.extend(
@@ -4236,6 +4237,7 @@ impl SimSession {
                     id: p.peer_id,
                     team: p.team,
                     position: p.position,
+                    alive: !p.is_dead(),
                 }),
         );
         feet
@@ -5861,6 +5863,7 @@ impl SimSession {
                             &mut self.ai_gun_rng,
                             dt,
                         );
+                        ai::brake_at_edge(veh, &self.world, &mut bot_inputs[vi]);
                         veh.steer_painted(&mut bot_inputs[vi], dt, &mut self.effects_rng);
                         continue;
                     }
@@ -5939,7 +5942,7 @@ impl SimSession {
                     if let Some(limit) = speed_limit {
                         ai::pace_route(veh, &mut bot_inputs[vi], limit);
                     }
-                    if self.mission_runtime.is_none() && veh.bot_tactic.is_none() {
+                    if self.mission_runtime.is_none() {
                         ai::brake_at_edge(veh, &self.world, &mut bot_inputs[vi]);
                     }
                 }
@@ -7072,7 +7075,9 @@ impl SimSession {
             self.foot_death();
         }
 
-        let pedestrians = self.objective_pedestrians(false);
+        // A dead walker still counts for the team and drops a trout where they lie.
+        let with_dead = self.mode_runtime.mode == GameMode::CaptureTheTrout;
+        let pedestrians = self.objective_pedestrians(with_dead);
         let before_mode = self.events.len();
         self.mode_runtime.remote_fuse = self.local_peer_id.is_some() && !self.mp_is_host;
         (self.mode_runtime.remote_cars).clone_from(&self.remote_vehicle_ids);

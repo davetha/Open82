@@ -11491,6 +11491,9 @@ pub struct VehiclePaintDamageState {
     pub stamp_h: usize,
     pub stamp_rgba: Vec<u8>,
     pub canvases: HashMap<Entity, VehiclePaintCanvas>,
+    /// New materials on their way to the graphics card, and for how many pictures yet. A body
+    /// that got one at once would be missing from the next picture.
+    arriving: Vec<(Entity, Handle<StandardMaterial>, u8)>,
 }
 
 impl VehiclePaintDamageState {
@@ -11575,11 +11578,8 @@ impl VehiclePaintDamageState {
             });
             cloned_mat.base_color_texture = Some(img_h.clone());
             let mat_h = materials.add(cloned_mat);
-            for pe in painted_entities {
-                if let Ok(mut mat_ref) = paint_mesh_q.get_mut(pe) {
-                    mat_ref.0 = mat_h.clone();
-                }
-            }
+            self.arriving
+                .extend((painted_entities.into_iter()).map(|e| (e, mat_h.clone(), 3)));
             slot.insert(VehiclePaintCanvas {
                 paint_name: surface.paint_name.clone(),
                 width: w,
@@ -11727,6 +11727,15 @@ pub fn sync_vehicle_paint_damage_system(
     else {
         return;
     };
+    paint_damage.arriving.retain_mut(|(part, material, left)| {
+        *left -= 1;
+        if *left == 0
+            && let Ok(mut worn) = paint_mesh_q.get_mut(*part)
+        {
+            worn.0 = material.clone();
+        }
+        *left > 0
+    });
     let mut pending = std::mem::take(&mut sim_res.pending_paint_dents);
     let mut live_entities: HashMap<u32, (Entity, Option<&VehiclePaintSurface>)> = HashMap::new();
     for (ent, vis, surf) in &veh_q {
@@ -16668,7 +16677,8 @@ mod wasm_entry {
                     .trim_end_matches(".msa")
                     .trim_end_matches(".MSA")
                     .to_ascii_lowercase();
-                if ["m02", "m05", "m06", "m09", "m12", "m14", "m15"].contains(&stem_low.as_str()) {
+                // The drivers of every arena, also those of the general `ais.cfg`.
+                if stem_low.starts_with('m') {
                     for va in [
                         "vaL_X999.vdf",
                         "vaLal999.vdf",

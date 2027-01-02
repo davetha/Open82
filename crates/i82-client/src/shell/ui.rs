@@ -3522,7 +3522,12 @@ fn render_multiplayer_screen(
                 ));
                 commands.spawn((
                     ChildOf(row),
-                    Text::new(format!("{}/{}", r.players, r.max_players)),
+                    // Computer drivers take a place too.
+                    Text::new(format!(
+                        "{}/{}",
+                        r.players + usize::from(r.ai_bots),
+                        r.max_players
+                    )),
                     TextFont {
                         font_size: FontSize::Px(11.5),
                         ..default()
