@@ -457,7 +457,9 @@ pub fn spawn_arena(
             break;
         }
         let pos = Vec3::from_array(light.position);
-        if !pos.is_finite() || light.color_rgb == [0, 0, 0] {
+        // One light of t25 reaches 40 cm, which the widening below would turn into a floodlight.
+        let unseen = light.radius.max(light.distance) < 1.0;
+        if !pos.is_finite() || light.color_rgb == [0, 0, 0] || unseen {
             continue;
         }
         let range = if cfg.enhanced_lighting {

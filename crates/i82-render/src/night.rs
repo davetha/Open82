@@ -803,7 +803,11 @@ impl Pavement {
         };
         let texels = orm.as_chunks_mut::<4>().0.iter_mut().zip(depth);
         for (i, (px, depth)) in texels.enumerate() {
-            let rough = f32::from(px[1]) / 255.0;
+            let mut rough = f32::from(px[1]) / 255.0;
+            if class == SurfaceClass::Asphalt {
+                // Polished enough to show a streak of neon, which the sun would turn to foil.
+                rough = (rough - 0.34).max(0.0);
+            }
             let dry = floor + (1.0 - floor) * rough;
             let (rough, water) = match self {
                 Self::Dry => (dry, 0.0),

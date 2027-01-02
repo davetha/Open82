@@ -619,6 +619,8 @@ pub struct ActiveSim {
     pub prev_ped_pose: (Vec3, f32),
     pending_ped_input: i82_sim::pedestrian::PedestrianInput,
     pub chase_yaw: f32,
+    /// How far the chase camera is from the car, which only grows bit by bit.
+    chase_reach: Option<f32>,
     pub chase_pitch: f32,
     pub show_scoreboard: bool,
     pub show_wireframe_map: bool,
@@ -3686,6 +3688,7 @@ pub fn spawn_playable_arena(
             prev_ped_pose,
             pending_ped_input: default(),
             chase_yaw: init_chase_yaw,
+            chase_reach: None,
             chase_pitch: 0.174_532_92,
             show_scoreboard: false,
             show_wireframe_map: false,
@@ -4334,6 +4337,11 @@ fn hud_view(sim: &ActiveSim) -> CameraMode {
     }
 }
 
+/// The chase camera's distance after `dt`, on its way from `old` to `far`.
+fn eased_reach(old: f32, far: f32, dt: f32) -> f32 {
+    far.min(old + (far - old) * (15.0 * dt).min(1.0))
+}
+
 /// The four F4 cameras, fixed to the car (0x10059264): past the left front wheel, back past
 /// the left rear wheel, under the nose, and straight down from above.
 fn cinematic_view(
@@ -4368,8 +4376,8 @@ fn chase_camera_pose_from_sim(sim_res: &ActiveSim, clear: &mut f32) -> (Vec3, Ve
     let sim = &sim_res.session;
     // Away from the car's middle by the player's own factor, but never into a wall.
     let chase = |v: &i82_sim::vehicle::VehicleState, pos: Vec3, rot: Quat| {
-        let yaw = sim_res.chase_yaw + sim_res.look_yaw_offset;
-        let (eye, look) = retail_chase_view(&v.spec, pos, rot, yaw, sim_res.chase_pitch);
+        let (eye, look) =
+            retail_chase_view(&v.spec, pos, rot, sim_res.chase_yaw, sim_res.chase_pitch);
         let middle = pos + rot * v.spec.bbox_center;
         let mut eye = middle + (eye - middle) * sim_res.chase_distance;
         if sim_res.chase_distance > 1.0 || sim_res.watching.is_some() {
@@ -5331,6 +5339,8 @@ pub fn step_simulation_system(
                     cmd.pedestrian.sprint |= ghb;
                     cmd.pedestrian.jump |= pad_special_pressed;
                 }
+                let speed = sim_res.session.pedestrian.velocity.with_y(0.0).length();
+                cmd.pedestrian.move_forward = whole_steps(cmd.pedestrian.move_forward, speed > 1.0);
             }
         }
         if !player_inactive_or_pending {
@@ -6182,6 +6192,25 @@ pub fn step_simulation_system(
                                 .map(|v| v.rotation)
                         })
                         .unwrap_or(Quat::IDENTITY);
+                    // The flash points the way the shot goes, also out of a turret, and is turned
+                    // at random (0x1018c6a0).
+                    let shot = projectile_id
+                        .and_then(|id| session.projectiles.iter().find(|p| p.id == id))
+                        .and_then(|p| p.velocity.try_normalize());
+                    let turned = (session.sim_time * 7919.0).rem_euclid(std::f32::consts::TAU);
+                    let flash_rot = shot
+                        .map_or(shooter_rot, |d| Quat::from_rotation_arc(Vec3::Z, d))
+                        * Quat::from_rotation_z(turned);
+                    // 0x101bf62a: the rocket launcher on a turret names no flash.
+                    let on_turret = session
+                        .vehicles
+                        .iter()
+                        .position(|v| v.id == *vehicle_id)
+                        .and_then(|i| session.vehicle_weapons.get(i))
+                        .is_some_and(|slots| {
+                            let mut guns = slots.iter().filter(|s| s.class == *class);
+                            guns.next().is_some_and(|s| s.turreted) && guns.all(|s| s.turreted)
+                        });
                     if *class == WeaponClass::SpecialSuccler {
                         puffs::jump_jets(&mut commands, *vehicle_id);
                     }
@@ -6193,7 +6222,7 @@ pub fn step_simulation_system(
                             let kind = if *class == WeaponClass::Slug { 0 } else { 2 };
                             sim_res
                                 .pending_muzzle_flashes
-                                .push((*position, shooter_rot, kind));
+                                .push((*position, flash_rot, kind));
                             // Only the guns on a car throw brass.
                             if on_foot.is_some() {
                                 continue;
@@ -6234,9 +6263,11 @@ pub fn step_simulation_system(
                         }
                         // 0x101beb98..0x101bf532: only machine guns and rockets name a flash.
                         WeaponClass::Rocket => {
-                            sim_res
-                                .pending_muzzle_flashes
-                                .push((*position, shooter_rot, 1));
+                            sim_res.pending_muzzle_flashes.push((
+                                *position,
+                                flash_rot,
+                                if on_turret { 3 } else { 1 },
+                            ));
                         }
                         WeaponClass::BouncingMissile
                         | WeaponClass::IrMissile
@@ -12404,7 +12435,8 @@ pub fn camera_controller_system(
         if let Some(v) = sim_res.followed_vehicle().cloned() {
             let (_, rot) = sim_res.interpolated_vehicle_pose(v.id, v.position, v.rotation);
             let fwd = (rot * Vec3::Z).normalize_or(Vec3::Z);
-            let target_yaw = fwd.x.atan2(fwd.z);
+            // Looking aside or back swings the camera around the car (0x100c2dd0).
+            let target_yaw = fwd.x.atan2(fwd.z) + sim_res.look_yaw_offset;
             let dyaw = (target_yaw - sim_res.chase_yaw + std::f32::consts::PI)
                 .rem_euclid(std::f32::consts::TAU)
                 - std::f32::consts::PI;
@@ -12416,6 +12448,9 @@ pub fn camera_controller_system(
                     && ((wrecked && !v.destroyed) || at.distance(v.position) > 5.0 + 100.0 * dt)
             });
             *last_car = Some((v.id, v.position, v.destroyed));
+            if moved {
+                sim_res.chase_reach = None;
+            }
             let alpha_yaw = if moved { 1.0 } else { 1.0 - (-dt / 0.25).exp() };
             sim_res.chase_yaw += dyaw * alpha_yaw;
 
@@ -12442,7 +12477,24 @@ pub fn camera_controller_system(
         }
 
         let mut clear = f32::INFINITY;
-        let (desired_pos, look_target) = chase_camera_pose_from_sim(sim_res, &mut clear);
+        let (mut desired_pos, mut look_target) = chase_camera_pose_from_sim(sim_res, &mut clear);
+        // 0x100c7c61: behind a wall that ends, the camera moves back out instead of jumping. It
+        // still comes closer at once, where the original looks through the wall for a moment.
+        let chased = sim_res
+            .followed_vehicle()
+            .filter(|_| sim_res.cam_mode == CameraMode::Chase)
+            .map(|v| {
+                let (pos, rot) = sim_res.interpolated_vehicle_pose(v.id, v.position, v.rotation);
+                pos + rot * v.spec.bbox_center
+            });
+        sim_res.chase_reach = chased.map(|middle| {
+            let far = desired_pos.distance(middle);
+            let reach = (sim_res.chase_reach).map_or(far, |old| eased_reach(old, far, dt));
+            let nearer = (desired_pos - middle) * (reach / far.max(0.01) - 1.0);
+            desired_pos += nearer;
+            look_target += nearer;
+            reach
+        });
         sim_res.from_above = from_above_left(sim_res.from_above, clear, dt);
         // Lock camera translation directly to the interpolated vehicle pivot (matching retail
         // 0x100c2de6). Exponentially lagging world-space camera translation behind a moving car
@@ -17949,6 +18001,18 @@ fn queue_wasm_one_shot(
     }
 }
 
+/// 0x10098746, 0x10098813: on foot a stick pressed half way starts a run, a third of the way keeps
+/// it going, and there is only one speed.
+fn whole_steps(stick: f32, running: bool) -> f32 {
+    if stick > if running { 0.3 } else { 0.5 } {
+        1.0
+    } else if stick < -0.5 {
+        -1.0
+    } else {
+        0.0
+    }
+}
+
 fn resolve_snapped_look_yaw(look_left: bool, look_right: bool, look_back: bool) -> f32 {
     let side_axis = (look_left as i8 - look_right as i8) as f32;
     if side_axis > 0.5 {
@@ -18360,6 +18424,23 @@ mod tests {
                 .sum();
             assert!((299..=301).contains(&made), "{fps}: {made}");
         }
+    }
+
+    #[test]
+    fn wave331_the_chase_camera_backs_out_but_closes_in_at_once() {
+        assert_eq!(eased_reach(8., 4., 1. / 60.), 4.);
+        assert_eq!(eased_reach(4., 8., 1. / 60.), 5.);
+        assert_eq!(eased_reach(4., 8., 0.1), 8.);
+    }
+
+    #[test]
+    fn wave331_a_half_pressed_stick_keeps_a_run_but_does_not_start_one() {
+        assert_eq!(whole_steps(0.4, false), 0.0);
+        assert_eq!(whole_steps(0.6, false), 1.0);
+        assert_eq!(whole_steps(0.4, true), 1.0);
+        assert_eq!(whole_steps(0.2, true), 0.0);
+        assert_eq!(whole_steps(-0.4, true), 0.0);
+        assert_eq!(whole_steps(-0.6, false), -1.0);
     }
 
     #[test]

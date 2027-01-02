@@ -301,7 +301,7 @@ impl SurfaceClass {
         // depth_uv is a fraction of the texture. Ground quads are 16 m, so 0.005 is 8 cm.
         // Keeping it physically small keeps far-field parallax below one pixel.
         match self {
-            Self::Asphalt => p(0.46, 0.0, 0.42, 0.55, 0.0016, 0.80),
+            Self::Asphalt => p(0.80, 0.0, 0.32, 0.55, 0.0016, 0.80),
             Self::Concrete => p(0.76, 0.0, 0.34, 0.60, 0.0040, 0.60),
             Self::Masonry => p(0.84, 0.0, 0.30, 0.90, 0.0120, 0.35),
             Self::Polished => p(0.34, 0.0, 0.50, 0.30, 0.0, 0.85),
