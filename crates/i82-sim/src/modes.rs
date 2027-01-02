@@ -622,9 +622,27 @@ fn improvised_course(world: &SimWorld, nav: Option<&i82_formats::aim::AimNavMesh
     gates
 }
 
-/// Level ground that is not far below `start`.
+/// Level ground that is not far below `start`, with room to turn before the next drop.
 fn fit_for_gate(world: &SimWorld, at: Vec3, start: Vec3) -> bool {
-    world.sample_ground(at).normal.y > 0.97 && at.y > start.y - 15.
+    world.sample_ground(at).normal.y > 0.97
+        && at.y > start.y - 15.
+        && !(0..16).any(|i| {
+            drops_off(
+                world,
+                at,
+                glam::Quat::from_rotation_y(i as f32 * std::f32::consts::FRAC_PI_8) * Vec3::Z,
+            )
+        })
+}
+
+fn drops_off(world: &SimWorld, mut at: Vec3, way: Vec3) -> bool {
+    (0..7).any(|_| {
+        let next = at + way * 4.;
+        let floor = world.sample_ground_below(next, at.y + 1.5).height;
+        let falls = at.y - floor > 4.8;
+        at = next.with_y(floor);
+        falls
+    })
 }
 
 fn half_way(path: &[Vec3]) -> Option<Vec3> {
@@ -664,6 +682,14 @@ impl ModeRuntime {
             && self
                 .match_exit_deadline
                 .is_some_and(|t| self.clock_ticks() / Self::TICKS_PER_SECOND > t)
+    }
+
+    /// The gate a racing driver came through last.
+    pub(crate) fn gate_before(&self, vehicle_id: u32) -> Option<Vec3> {
+        let gates = &self.race.as_ref()?.checkpoints;
+        let row = self.scores.iter().find(|r| r.vehicle_id == vehicle_id)?;
+        let last = row.next_checkpoint + gates.len().checked_sub(1)?;
+        gates.get(last % gates.len()).copied()
     }
 
     fn time_expired(&self) -> bool {

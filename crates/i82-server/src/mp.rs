@@ -579,6 +579,11 @@ pub enum ClientPacket {
         #[serde(default)]
         granted: bool,
     },
+    /// The spawn marker one of the sender's drivers is about to appear at.
+    ClaimSpawn {
+        car_id: u32,
+        marker: u32,
+    },
     SetTeam {
         team: i32,
     },
@@ -635,6 +640,10 @@ pub struct ActiveHazardSnap {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerPacket {
+    SpawnClaimed {
+        car_id: u32,
+        marker: u32,
+    },
     CarWanted {
         peer_id: u32,
         car_id: u32,
@@ -1185,6 +1194,18 @@ impl RoomState {
         {
             self.car_wanted.remove(&by);
             let _ = self.tx.send(RoomMessage::to_room(j));
+        }
+    }
+
+    fn claim_spawn(&self, sender: u32, car_id: u32, marker: u32) {
+        let bot = (car_id != sender).then_some(car_id);
+        let others: Vec<u32> = (self.peers.keys().copied())
+            .filter(|&p| p != sender)
+            .collect();
+        if self.combat_source(sender, bot) == Some(car_id)
+            && let Ok(j) = serde_json::to_string(&ServerPacket::SpawnClaimed { car_id, marker })
+        {
+            let _ = self.tx.send(RoomMessage::to_peers(j, others));
         }
     }
 
@@ -2862,6 +2883,13 @@ impl MpHub {
                                         let _ = r.tx.send(RoomMessage::to_room(j));
                                     }
                                 }
+                            }
+                        }
+                        ClientPacket::ClaimSpawn { car_id, marker } => {
+                            if let Some(rk) = &joined_room
+                                && let Some(r) = self.rooms.read().await.get(rk)
+                            {
+                                r.claim_spawn(peer_id, car_id, marker);
                             }
                         }
                         ClientPacket::TakeCar {
@@ -4934,6 +4962,20 @@ Vehicle_Data {
                 Some(FIRST_BOT_ID)
             );
         }
+        // Wave 342: a claim counts for the sender's own drivers only.
+        for car_id in [host_id, guest_id] {
+            guest
+                .send(&ClientPacket::ClaimSpawn { car_id, marker: 7 })
+                .await;
+        }
+        host.expect("spawn claim", |p| match p {
+            ServerPacket::SpawnClaimed { car_id, marker } => {
+                assert_eq!((*car_id, *marker), (guest_id, 7));
+                true
+            }
+            _ => false,
+        })
+        .await;
         // Wave 278: only the owner can turn a car over, and only to somebody who asked for it.
         let take = |car_id, by, granted| ClientPacket::TakeCar {
             car_id,

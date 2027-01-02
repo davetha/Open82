@@ -5271,7 +5271,7 @@ fn update_driving_hud_images_and_radar(
             .any(|s| usize::from(s.0) == channel);
         match snap.threats.warnings[channel] {
             2.. => Some((Color::srgb(1.0, 0.0, 0.0), BLEND_AA)),
-            _ if !((t_now / 0.2) as u32).is_multiple_of(2) => None,
+            _ if !snap.seeker_lamps[channel] => None,
             _ if shielded => Some((Color::srgb(1.0, 0.251, 0.0), BLEND_88)),
             _ => Some((Color::srgb(1.0, 1.0, 0.0), BLEND_AA)),
         }
@@ -6098,6 +6098,7 @@ mod tests {
             no_cockpit: false,
             internal_damage: Default::default(),
             damage_lamps: Default::default(),
+            seeker_lamps: [false; 2],
             threats: Default::default(),
             weapons: Vec::new(),
             weapon_states: Vec::new(),
@@ -6337,6 +6338,7 @@ mod tests {
             no_cockpit: false,
             internal_damage: Default::default(),
             damage_lamps: Default::default(),
+            seeker_lamps: [false; 2],
             threats: Default::default(),
             weapons: Vec::new(),
             weapon_states: Vec::new(),
@@ -6500,6 +6502,7 @@ mod tests {
                 no_cockpit: false,
                 internal_damage: Default::default(),
                 damage_lamps: Default::default(),
+                seeker_lamps: [false; 2],
                 threats: Default::default(),
                 weapons: Vec::new(),
                 weapon_states: Vec::new(),

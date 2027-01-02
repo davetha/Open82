@@ -51,6 +51,59 @@ impl DamageLamps {
     }
 }
 
+/// The radar and heat lamps (0x1014184a). Each has a clock of its own.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ThreatLamps {
+    levels: [u8; 2],
+    clocks: [f64; 2],
+    pub lit: [bool; 2],
+}
+
+impl ThreatLamps {
+    const HALF_PERIOD: f64 = 0.2;
+
+    /// True for each lamp that just came on and sounds its alarm. A missile holds its lamp on,
+    /// with a steady tone instead.
+    pub fn step(&mut self, levels: [u8; 2], powered: bool, dt: f32) -> [bool; 2] {
+        std::array::from_fn(|i| {
+            if levels[i] != self.levels[i] {
+                self.levels[i] = levels[i];
+                self.clocks[i] = 0.;
+            } else if powered {
+                self.clocks[i] += f64::from(dt);
+            }
+            let was = self.lit[i];
+            self.lit[i] = match levels[i] {
+                0 => false,
+                1 => self.clocks[i] % (2. * Self::HALF_PERIOD) < Self::HALF_PERIOD,
+                _ => true,
+            };
+            powered && levels[i] == 1 && self.lit[i] && !was
+        })
+    }
+}
+
+#[test]
+fn wave342_each_seeker_lamp_blinks_on_its_own_clock() {
+    let mut lamps = ThreatLamps::default();
+    let dt = 1. / 80.;
+    let mut run = |levels, powered, steps| {
+        let mut beeps = [0; 2];
+        for _ in 0..steps {
+            let on = lamps.step(levels, powered, dt);
+            (0..2).for_each(|i| beeps[i] += usize::from(on[i]));
+        }
+        (beeps, lamps.lit)
+    };
+    assert_eq!(run([1, 0], true, 20), ([1, 0], [false, false]));
+    // Heat starts lit although radar is dark by now.
+    assert_eq!(run([1, 1], true, 8), ([0, 1], [false, true]));
+    assert_eq!(run([1, 1], true, 16).1, [true, false]);
+    // A missile holds the lamp without beeping, and no power means no sound.
+    assert_eq!(run([2, 0], true, 80), ([0, 0], [true, false]));
+    assert_eq!(run([2, 1], false, 80).0, [0, 0]);
+}
+
 #[test]
 fn wave249_lamps_flash_faster_with_damage_and_beep_when_they_come_on() {
     let run = |engine: f32, running: bool| {

@@ -23,10 +23,10 @@ use crate::{
     RenderError, RenderResult, SbxAnimClip, SbxAnimatedNode, SbxEyeSocket, SbxUvAnim,
     SwitchAnimNode, VehicleBodyPanel, VehicleCockpitArrow, VehicleCockpitGauge, VehicleCockpitLamp,
     VehicleCockpitRadarPanel, VehicleCockpitReadout, VehicleCockpitVpit, VehicleCockpitWeaponPanel,
-    VehicleCockpitWindshield, VehicleExteriorBody, VehicleHeadlightProjector, VehicleLamp,
-    VehicleMortar, VehiclePaintMesh, VehiclePaintSurface, VehiclePovHandgunRig, VehicleRegenGlow,
-    VehicleRobotLimb, VehicleRotorBlade, VehicleShockSkin, VehicleSteeringWheel, VehicleWheel,
-    VehicleWheelRimMesh,
+    VehicleCockpitWindshield, VehicleDrill, VehicleExteriorBody, VehicleHeadlightProjector,
+    VehicleLamp, VehicleMortar, VehiclePaintMesh, VehiclePaintSurface, VehiclePovHandgunRig,
+    VehicleRegenGlow, VehicleRobotLimb, VehicleRotorBlade, VehicleShockSkin, VehicleSteeringWheel,
+    VehicleWheel, VehicleWheelRimMesh,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2949,7 +2949,7 @@ pub fn spawn_sbx_model_opts(
             // Tandem rotors on hidden disc aircraft (aavhrcg1.sbx UFO & aavhrcg2.sbx Helicopter)
             let mut cur = Some(node_idx);
             let mut guard = 0usize;
-            let mut rotor_anc = None;
+            let (mut rotor_anc, mut drill_anc) = (None, None);
             let mut robot_anc: Option<(usize, bool, bool)> = None;
             // From the mesh outwards: the arms come before the turntable they stand on.
             let mut bunker_anc: Vec<(usize, BunkerTurret)> = Vec::new();
@@ -2961,6 +2961,9 @@ pub fn spawn_sbx_model_opts(
                 let cname = model.nodes[ci].name.to_ascii_lowercase();
                 if rotor_anc.is_none() && (cname == "blade1" || cname == "blade2") {
                     rotor_anc = Some(ci);
+                }
+                if drill_anc.is_none() && cname.starts_with("drill") {
+                    drill_anc = Some(ci);
                 }
                 if cname.starts_with("pivotx_") {
                     bunker_anc.push((ci, BunkerTurret::Arms));
@@ -3000,6 +3003,23 @@ pub fn spawn_sbx_model_opts(
                 });
                 submesh_parent = piv_ent;
                 node_tf = safe_transform_from_mat4(piv_mat.inverse() * node_world);
+            } else if let Some(joint) = drill_anc
+                && let drill = &model.nodes[joint]
+                && let base = safe_transform_from_mat4(mat4_from_d3d_rows(&drill.local_transform))
+                && let Some(clip) = sbx_clips(drill, base).into_iter().next()
+            {
+                let at = model.world_transform(joint);
+                let pivot = *rotor_pivots.entry(joint).or_insert_with(|| {
+                    let drill = VehicleDrill {
+                        holder: at * base.to_matrix().inverse(),
+                        base,
+                        clip,
+                    };
+                    let bundle = (drill.pose(0.), Visibility::default(), drill, ChildOf(root));
+                    (commands.spawn(bundle).id(), at)
+                });
+                submesh_parent = pivot.0;
+                node_tf = safe_transform_from_mat4(at.inverse() * node_world);
             } else if !bunker_anc.is_empty() {
                 let (mut parent, mut origin) = (root, Vec3::ZERO);
                 for (joint, part) in bunker_anc.into_iter().rev() {
@@ -4558,7 +4578,18 @@ pub fn spawn_vehicle_with_cockpit_opt(
     }
 
     // Retail CAR::Render (0x10055ff3 -> 0x10055360): additive BDY energy glow shell pulsed
-    // over 0.8 s in RGB (255, 207, 239) during Regen_Object regeneration.
+    // over 0.8 s in RGB (207, 239, 255) during Regen_Object regeneration.
+    let body_at = (0..body_model.nodes.len())
+        .find(|&i| {
+            body_model.nodes[i]
+                .name
+                .to_ascii_uppercase()
+                .ends_with("BDY")
+                && should_render_node(&body_model, i, ModelLod::Lod1)
+        })
+        .map_or(Vec3::ZERO, |i| {
+            body_model.world_transform(i).w_axis.truncate()
+        });
     let regen_mat = materials.add(StandardMaterial {
         base_color: Color::BLACK,
         alpha_mode: AlphaMode::Add,
@@ -4570,7 +4601,7 @@ pub fn spawn_vehicle_with_cockpit_opt(
     let regen_light = commands
         .spawn((
             PointLight {
-                color: Color::srgb(1.0, 207.0 / 255.0, 239.0 / 255.0),
+                color: Color::srgb(207.0 / 255.0, 239.0 / 255.0, 1.0),
                 intensity: 0.0,
                 range: 18.0,
                 shadow_maps_enabled: false,
@@ -4583,7 +4614,8 @@ pub fn spawn_vehicle_with_cockpit_opt(
         .id();
     let regen_root = commands
         .spawn((
-            Transform::from_scale(Vec3::splat(1.015)),
+            // 0x10055488: a tenth larger than the car, about the origin of its body.
+            Transform::from_translation(body_at * -0.1).with_scale(Vec3::splat(1.1)),
             Visibility::Hidden,
             VehicleRegenGlow {
                 material: regen_mat.clone(),
@@ -5174,7 +5206,7 @@ pub fn spawn_cut_motorcycle(
     let regen_light = commands
         .spawn((
             PointLight {
-                color: Color::srgb(1.0, 207.0 / 255.0, 239.0 / 255.0),
+                color: Color::srgb(207.0 / 255.0, 239.0 / 255.0, 1.0),
                 intensity: 0.0,
                 range: 18.0,
                 shadow_maps_enabled: false,

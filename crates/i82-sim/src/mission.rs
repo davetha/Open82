@@ -151,7 +151,10 @@ pub struct Artillery {
     burst_end: f32,
     next_burst: f32,
     /// What is left of each laser's own burst.
-    laser_left: Vec<f32>,
+    /// Seconds each weapon still fires by its own decision.
+    held: Vec<f32>,
+    /// Thirtieths of a second until the guns may decide again.
+    dice: f32,
     rng: u32,
 }
 
@@ -737,7 +740,8 @@ impl MissionRuntime {
                         offset: Vec3::ZERO,
                         slew: Vec2::ZERO,
                         burst_end: 0.0,
-                        laser_left: Vec::new(),
+                        held: Vec::new(),
+                        dice: 0.,
                         next_burst: 0.0,
                         rng: placement as u32 + 1,
                     },
@@ -1405,21 +1409,66 @@ impl MissionRuntime {
             // 0x1004f5cd: a burst pulls every trigger at any distance, like held buttons. The 200 m
             // and laser range tests belong to the weapons' own decisions before it.
             let bursting = gun.track(predicted, now, dt);
-            // 0x1004f55f: besides, a laser opens up by itself once it points at the target.
+            // 0x1004f4ad-0x1004f592: besides, within 200 m every weapon decides for itself once it
+            // points at the target.
             let nerve = crate::ai::LaserNerve::new(gun.rate, gun.skill);
             let body = &gun.shooter;
-            gun.laser_left.resize(gun.weapons.len(), 0.);
-            for (slot, left) in gun.weapons.iter().zip(&mut gun.laser_left) {
+            let near = offset.with_y(0.).length_squared() < 40_000.;
+            gun.dice += dt * 30.;
+            let due = gun.dice >= 1.;
+            gun.dice = gun.dice.fract();
+            gun.held.resize(gun.weapons.len(), 0.);
+            let mut pulls = vec![bursting; gun.weapons.len()];
+            // 0x1004f538: a weapon of the same kind follows the one before it.
+            let mut before = None;
+            for (i, (slot, left)) in gun.weapons.iter().zip(&mut gun.held).enumerate() {
                 *left = (*left - dt).max(0.);
-                if slot.class == crate::WeaponClass::Laser && *left <= 0. {
-                    let bore = slot.bore(body);
-                    let mount = (body.spec).muzzle_local_for_mount(&slot.mount, slot.turreted);
-                    let muzzle = body.position + body.rotation * mount;
-                    *left = crate::ai::laser_burst(&nerve, muzzle, bore, pos, slot, &mut gun.rng)
-                        .unwrap_or(0.);
-                }
+                let class = std::mem::discriminant(&slot.class);
+                let fires = *left > 0.
+                    || match before {
+                        Some((kind, fired)) if kind == class => near && fired,
+                        _ if !near => false,
+                        _ => {
+                            let bore = slot.bore(body);
+                            let mount =
+                                (body.spec).muzzle_local_for_mount(&slot.mount, slot.turreted);
+                            let muzzle = body.position + body.rotation * mount;
+                            match slot.class {
+                                crate::WeaponClass::Laser => {
+                                    *left = crate::ai::laser_burst(
+                                        &nerve,
+                                        muzzle,
+                                        bore,
+                                        pos,
+                                        slot,
+                                        &mut gun.rng,
+                                    )
+                                    .unwrap_or(0.);
+                                    *left > 0.
+                                }
+                                // Its jet has to sweep the target first, which a burst sees to.
+                                crate::WeaponClass::Flame => false,
+                                class => {
+                                    let hits = due
+                                        && crate::ai::gun_decides(
+                                            pos - muzzle,
+                                            bore * slot.bullet_velocity - velocity,
+                                            [gun.rate, gun.skill],
+                                            false,
+                                            &mut gun.rng,
+                                        );
+                                    if hits && class == crate::WeaponClass::Slug {
+                                        *left = 1.3;
+                                    }
+                                    hits
+                                }
+                            }
+                        }
+                    };
+                before = Some((class, fires));
+                pulls[i] |= fires;
             }
-            if !bursting && gun.laser_left.iter().all(|left| *left <= 0.) {
+            if !pulls.contains(&true) {
                 continue;
             }
             let error = Quat::from_rotation_arc(
@@ -1431,8 +1480,8 @@ impl MissionRuntime {
                 velocity,
                 error,
             };
-            for (slot, left) in gun.weapons.iter_mut().zip(&gun.laser_left).take(6) {
-                if (bursting || *left > 0.) && slot.cooldown <= 0. && slot.ammo > 0 {
+            for (slot, pull) in gun.weapons.iter_mut().zip(pulls).take(6) {
+                if pull && slot.cooldown <= 0. && slot.ammo > 0 {
                     fire(&gun.shooter, slot, &aim);
                 }
             }
@@ -5681,13 +5730,21 @@ mod tests {
         sim.events.clear();
         tick(&mut sim, 3 * 80);
         assert!(sim.sim_time < until);
-        sim.events.clear();
-        tick(&mut sim, 40);
-        assert!(
-            !sim.events
-                .iter()
+        let fires = |sim: &mut SimSession, seconds: usize| {
+            sim.events.clear();
+            tick(sim, seconds * 80);
+            (sim.events.iter())
                 .any(|e| matches!(e, SimEvent::WeaponFired{vehicle_id,..} if *vehicle_id == owner))
-        );
+        };
+        // Between bursts its weapons go on by themselves while the target is within 200 m.
+        let (near, clock) = (sim.vehicles[0].position, sim.sim_time);
+        sim.sim_time = until - 2.;
+        assert!(fires(&mut sim, 1));
+        sim.vehicles[0].position += Vec3::X * 220.;
+        tick(&mut sim, 20);
+        assert!(!fires(&mut sim, 1) || sim.sim_time > until);
+        sim.vehicles[0].position = near;
+        sim.sim_time = clock;
         sim.sim_time = until;
         tick(&mut sim, 1);
         assert!(

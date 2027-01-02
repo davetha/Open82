@@ -2265,22 +2265,35 @@ fn gun_trigger(
     rng: &mut u32,
     skill: f32,
 ) -> Option<Vec3> {
-    // 0x100268a2 supplies 0.2 for the vehicle controller's rate.
-    if gun_draw(rng) + gun_draw(rng) + gun_draw(rng) > 400 {
-        return None;
-    }
     // 0x101c2ea6 measures from the firing node, not from where the gun is bolted on.
     let origin = slot.muzzle(bot, slot.bore(bot), world);
     let velocity = bot.velocity + slot.bore(bot) * slot.bullet_velocity;
-    let error = (gun_draw(rng) as f32 - 500.) * ((1. - skill) * 1.1) * 0.0005;
     let top_turret = crate::mount_group(&slot.mount).eq_ignore_ascii_case("Top_Turret");
-    shot_passes(
+    // 0x100268a2 supplies 0.2 for the vehicle controller's rate.
+    gun_decides(
         enemy.position - origin,
         velocity - enemy.velocity,
-        error,
+        [0.2, skill],
         top_turret,
+        rng,
     )
     .then_some(origin)
+}
+
+/// 0x101c2d80: whether a gun whose shot would pass its target pulls the trigger now.
+pub(crate) fn gun_decides(
+    delta: Vec3,
+    relative: Vec3,
+    [rate, skill]: [f32; 2],
+    top_turret: bool,
+    rng: &mut u32,
+) -> bool {
+    let draws = gun_draw(rng) + gun_draw(rng) + gun_draw(rng);
+    if draws as f32 > rate * 500. + 300. {
+        return false;
+    }
+    let error = (gun_draw(rng) as f32 - 500.) * ((1. - skill) * 1.1) * 0.0005;
+    shot_passes(delta, relative, error, top_turret)
 }
 
 /// How readily a laser opens up on its own (0x10279a10, 0x10279a28, 0x102799f8).

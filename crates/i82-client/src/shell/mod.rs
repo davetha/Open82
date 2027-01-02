@@ -4710,13 +4710,21 @@ fn handle_ws_packet(
                 }
             }
         }
+        "spawn_claimed" => {
+            let id = |k: &str| v.get(k).and_then(|x| x.as_u64()).map(|x| x as u32);
+            if let Some(sim) = active_sim
+                && let (Some(car), Some(marker)) = (id("car_id"), id("marker"))
+            {
+                sim.session.spawn_claimed_elsewhere(car, marker as usize);
+            }
+        }
         "prop_broken" => {
             let prop_id = v.get("prop_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
             if loading {
                 net.pending_broken_props.push(prop_id);
             } else if let Some(sim) = active_sim {
                 let vel = json_vec3(v.get("velocity"));
-                sim.session.apply_remote_prop_broken(prop_id, vel);
+                sim.session.hear_remote_prop_broken(prop_id, vel);
             }
         }
         "peer_killed" => {

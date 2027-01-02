@@ -273,6 +273,8 @@ pub struct HudSnapshot {
     /// Transmission, engine, suspension, brakes: lit at this moment.
     #[serde(default)]
     pub damage_lamps: [bool; 4],
+    /// Radar, heat: whether the lamp is in the bright half of its blinking.
+    pub seeker_lamps: [bool; 2],
     pub threats: ThreatFlags,
     pub weapons: Vec<WeaponSlot>,
     #[serde(default)]
@@ -575,7 +577,8 @@ pub struct SimSession {
     /// Players who have just been given a car, and until when old news of them may arrive.
     boarding_peers: std::collections::HashMap<u32, f32>,
     remote_ped_targets: std::collections::HashMap<u32, RemotePedTarget>,
-    remote_seeking: std::collections::HashMap<u32, Seeking>,
+    /// With the seconds since its owner last said so.
+    remote_seeking: std::collections::HashMap<u32, (Seeking, f32)>,
     /// Flame throwers other players hold down: car, mount, time left without news.
     remote_flames: Vec<(u32, usize, f32)>,
     /// The side the driver's arm is out on and for how long it has been coming.
@@ -643,6 +646,8 @@ pub struct SimSession {
     helper_feed_entries: Vec<(String, f32)>,
     player_engine_last_state: Option<(bool, f32)>,
     damage_lamps: lamps::DamageLamps,
+    seeker_lamps: lamps::ThreatLamps,
+    alarm_tones: [bool; 2],
     pub sim_time: f32,
     special_time_residual: f64,
     /// The running scene caught the player's car in a jump: it lands with this much gas.
@@ -666,6 +671,9 @@ pub struct SimSession {
     pending_cheats: cheats::PendingCheats,
     /// Network hits land between ticks. Hand their events out with the next step.
     net_events: Vec<SimEvent>,
+    peer_broken: std::collections::HashSet<u32>,
+    /// Where each racing bot has been about, and for how many seconds.
+    race_haunts: std::collections::HashMap<u32, (Vec3, f32)>,
     /// Peers whose wreck was already shown, by the time it blew up.
     remote_wrecks: std::collections::HashMap<u32, f32>,
     /// Gentle touches of this tick, for the mission script only.
@@ -1496,6 +1504,8 @@ impl SimSession {
             helper_feed_entries: Vec::new(),
             player_engine_last_state: None,
             damage_lamps: Default::default(),
+            seeker_lamps: Default::default(),
+            alarm_tones: [false; 2],
             feed: vec![format!(
                 "Entered {} - \"{}\" [{}]",
                 level_name,
@@ -1517,6 +1527,8 @@ impl SimSession {
             bail_out_dive: false,
             pending_cheats: Default::default(),
             net_events: Vec::new(),
+            peer_broken: Default::default(),
+            race_haunts: Default::default(),
             launched: Vec::new(),
             remote_wrecks: Default::default(),
             soft_rams: Vec::new(),
@@ -1835,6 +1847,8 @@ impl SimSession {
     /// 0x100312d0: a game against the computer starts everyone on any free marker, like a new car
     /// later on. Races keep their grid and missions their places.
     pub fn shuffle_starts(&mut self, seed: u32) {
+        // 0x100f03c2: the clock also sets what the computer drivers will roll.
+        self.ai_gun_rng = seed;
         if self.mission_runtime.is_some()
             || self.local_peer_id.is_some()
             || self.mode_runtime.mode == GameMode::Race
@@ -2395,7 +2409,7 @@ impl SimSession {
     /// are locking onto.
     pub fn set_remote_seeking(&mut self, vehicle_id: u32, seeking: Option<Seeking>) {
         match seeking {
-            Some(s) => self.remote_seeking.insert(vehicle_id, s),
+            Some(s) => self.remote_seeking.insert(vehicle_id, (s, 0.)),
             None => self.remote_seeking.remove(&vehicle_id),
         };
     }
@@ -2503,6 +2517,23 @@ impl SimSession {
         }
     }
 
+    /// 0x10037d70: another machine promises the marker to its driver `by`. The lower number keeps
+    /// it, and a driver of ours with a higher one draws again.
+    pub fn spawn_claimed_elsewhere(&mut self, by: u32, marker: usize) {
+        for i in 0..self.vehicles.len() {
+            let id = self.vehicles[i].id;
+            let yields =
+                by < self.to_wire_vid(id) && by != id && !self.remote_vehicle_ids.contains(&id);
+            if let Some(request) = &mut self.vehicles[i].regen
+                && yields
+                && request.spawn == Some(marker)
+            {
+                request.spawn = None;
+                request.sends = 0;
+            }
+        }
+    }
+
     /// Translate network peer id back to local vehicle id (my_peer_id -> 1) on inbound MP packets (MP-1).
     pub fn from_wire_vid(&self, wire_vid: u32) -> u32 {
         if let Some(my_id) = self.local_peer_id {
@@ -2601,7 +2632,9 @@ impl SimSession {
         position: Vec3,
         velocity: Vec3,
     ) {
+        let start = self.events.len();
         self.deploy_decoy(vehicle_id, is_flare, position, velocity);
+        self.keep_net_events(start);
     }
 
     fn deploy_decoy(&mut self, vehicle_id: u32, is_flare: bool, position: Vec3, velocity: Vec3) {
@@ -3009,6 +3042,22 @@ impl SimSession {
         }
     }
 
+    /// Something another player just broke, heard and seen here as well.
+    pub fn hear_remote_prop_broken(&mut self, prop_id: u32, impact_vel: Vec3) {
+        let start = self.events.len();
+        self.apply_remote_prop_broken(prop_id, impact_vel);
+        if self.events.len() > start {
+            self.peer_broken.insert(prop_id);
+        }
+        self.keep_net_events(start);
+    }
+
+    /// Whether the news came from the room, which then needs no telling.
+    pub fn broken_by_peer(&self, prop_id: u32) -> bool {
+        self.peer_broken.contains(&prop_id)
+    }
+
+    /// What had been broken before this player came in: no noise about it.
     pub fn apply_remote_prop_broken(&mut self, prop_id: u32, impact_vel: Vec3) {
         if let Some(i) = self
             .world
@@ -3731,6 +3780,7 @@ impl SimSession {
             from_handgun: false,
             flight,
         });
+        let start = self.events.len();
         self.events.push(SimEvent::WeaponFired {
             vehicle_id: owner_vehicle_id,
             class,
@@ -3738,6 +3788,7 @@ impl SimSession {
             position: origin,
             projectile_id: None,
         });
+        self.keep_net_events(start);
     }
 
     /// The mount next to where the other player's flames start burns on until the news stop.
@@ -3912,6 +3963,16 @@ impl SimSession {
     /// Transmission, engine, suspension, brakes, as on the HUD.
     pub fn damage_lamps(&self) -> [bool; 4] {
         self.damage_lamps.lit
+    }
+
+    /// Radar and heat, whether each lamp is in the bright half of its blinking.
+    pub fn seeker_lamps(&self) -> [bool; 2] {
+        self.seeker_lamps.lit
+    }
+
+    /// Alarms that go on for as long as they last: a missile on its way, and fire or oil.
+    pub fn alarm_tones(&self) -> [bool; 2] {
+        self.alarm_tones
     }
 
     /// Wrecked in a car or dead on foot, waiting to come back.
@@ -4662,13 +4723,7 @@ impl SimSession {
         self.vehicles
             .iter()
             .enumerate()
-            .filter(|(_, v)| {
-                v.is_active()
-                    && (v.up().y < 0.) == push
-                    && v.carjack_allowed
-                    // Another player's car can be taken, but its own machine must turn it over.
-                    && !(push && self.remote_vehicle_ids.contains(&v.id))
-            })
+            .filter(|(_, v)| v.is_active() && (v.up().y < 0.) == push && v.carjack_allowed)
             .filter_map(|(i, v)| {
                 self.pedestrian
                     .entry_door(v, &self.world)
@@ -5312,7 +5367,15 @@ impl SimSession {
                         }
                     }
                     ControlMode::OnFoot => {
-                        if let Some((vi, sign)) = self.push_target() {
+                        let push = self.push_target();
+                        if let Some((vi, _)) = push.filter(|&(i, _)| {
+                            self.remote_vehicle_ids.contains(&self.vehicles[i].id)
+                        }) {
+                            // Its own machine turns it over and throws the driver out.
+                            if !self.waits_for_car() {
+                                self.ask_for_car(vi);
+                            }
+                        } else if let Some((vi, sign)) = push {
                             let car = &mut self.vehicles[vi];
                             PedestrianState::push_from_door(car, sign);
                             self.events.push(SimEvent::VehiclePushed {
@@ -5438,7 +5501,8 @@ impl SimSession {
             // Retail manual W-5 + R5: .45 Handgun carries pv.id so MP damage works while from_handgun keeps headshot ejection
             self.pedestrian.handgun_cooldown = (self.pedestrian.handgun_cooldown - dt).max(0.0);
             let arm_out = self.reach_out(side_view.then_some(cmd.in_car_handgun_yaw), dt);
-            if (cmd.fire_in_car_handgun || (cmd.vehicle.fire && side_view && arm_out))
+            if (cmd.fire_in_car_handgun || (cmd.vehicle.fire && side_view))
+                && (arm_out || !side_view)
                 && self.pedestrian.handgun_cooldown <= 0.0
                 && !self.vehicles[pidx].destroyed
             {
@@ -5869,6 +5933,23 @@ impl SimSession {
                         && veh.spec.locomotion == ChassisLocomotion::Wheeled;
                     if let Some(checkpoint) = goal.0.filter(|_| racing) {
                         bot_targets[vi] = None;
+                        // Who drives to and fro in a pit goes on from the gate before it.
+                        let (place, since) =
+                            (self.race_haunts.entry(veh.id)).or_insert((veh.position, 0.));
+                        *since += dt;
+                        if place.distance_squared(veh.position) > 100. * 100. {
+                            (*place, *since) = (veh.position, 0.);
+                        } else if *since > 45.
+                            && let Some(gate) = self.mode_runtime.gate_before(veh.id)
+                            && (vehicles_snapshot.iter())
+                                .all(|v| v.position.distance_squared(gate) > 64.)
+                        {
+                            let on = self.world.sample_ground(gate).height + 0.04;
+                            veh.put_down(gate.with_y(on), checkpoint);
+                            (*place, *since) = (veh.position, 0.);
+                            bot_inputs[vi] = VehicleInput::default();
+                            continue;
+                        }
                         bot_inputs[vi] = ai::race(
                             veh,
                             checkpoint,
@@ -6000,7 +6081,12 @@ impl SimSession {
         }
 
         let mut warnings = [0; 2];
-        for (by, &(target, lamp)) in &self.remote_seeking {
+        // A player who goes silent stops counting after a second.
+        self.remote_seeking.retain(|_, (_, age)| {
+            *age += dt;
+            *age <= 1.
+        });
+        for (by, &((target, lamp), _)) in &self.remote_seeking {
             if Some(target) == self.local_peer_id
                 && let Some(level) = warnings.get_mut(usize::from(lamp))
                 && self.vehicles.iter().any(|v| v.id == *by && v.is_active())
@@ -6470,6 +6556,21 @@ impl SimSession {
             }
             self.world.drive_through(veh, &mut self.events);
         }
+        // 0x100308bc: each claim also goes to the other machines.
+        for v in &self.vehicles {
+            if let Some(request) = &v.regen
+                && let Some(marker) = request.spawn
+                && request.sends > 0
+                && request.since_send_ms == 0.
+                && self.local_peer_id.is_some()
+                && !self.remote_vehicle_ids.contains(&v.id)
+            {
+                self.events.push(SimEvent::SpawnClaimed {
+                    vehicle_id: v.id,
+                    marker: marker as u32,
+                });
+            }
+        }
         if player_replaced {
             self.finish_player_respawn();
         }
@@ -6751,6 +6852,21 @@ impl SimSession {
                 warnings = [0; 2];
             }
             weapons::seeker_warnings(&mut self.vehicles[i], warnings, &mut self.events);
+            let car = &self.vehicles[i];
+            let powered = car.is_active() && car.engine_running && car.ignition_delay() == 0.;
+            let shields = &car.spec.shields;
+            let shielded = [shields.radar_shield, shields.heat_shield];
+            let on = self.seeker_lamps.step(warnings, powered, dt);
+            for (on, shielded) in on.into_iter().zip(shielded) {
+                if on && !scene {
+                    self.events.push(SimEvent::SeekerAlarm { shielded });
+                }
+            }
+            let burning = car.threats.fire_timer > 0. || car.threats.oil_slick_timer > 0.;
+            self.alarm_tones = [warnings.contains(&2), burning].map(|a| a && powered && !scene);
+        } else {
+            self.seeker_lamps = Default::default();
+            self.alarm_tones = [false; 2];
         }
         // PEDO +0x38 and +0x3c both precede the mission pass. Hit
         // indices merge direct rounds with blasts in dispatch order.
@@ -7875,6 +7991,7 @@ impl SimSession {
                 no_cockpit: v.spec.no_cockpit,
                 internal_damage: v.internal_damage,
                 damage_lamps: self.damage_lamps.lit,
+                seeker_lamps: self.seeker_lamps.lit,
                 threats: v.threats,
                 weapons: self.vehicle_weapons[pidx].clone(),
                 weapon_states,
@@ -7955,6 +8072,7 @@ impl SimSession {
                 no_cockpit: false,
                 internal_damage: InternalDamage::default(),
                 damage_lamps: Default::default(),
+                seeker_lamps: [false; 2],
                 threats: ThreatFlags::default(),
                 weapons: Vec::new(),
                 weapon_states: Vec::new(),
@@ -9953,6 +10071,13 @@ mod tests {
             client.step(FIXED_DT, &PlayerCommand::default());
             assert_eq!(client.vehicles[0].threats.warnings, lamps, "{seeking:?}");
         }
+
+        // One who falls silent no longer counts after a second.
+        client.set_remote_seeking(101, Some((102, 1)));
+        for _ in 0..82 {
+            client.step(FIXED_DT, &PlayerCommand::default());
+        }
+        assert_eq!(client.vehicles[0].threats.warnings, [0, 0]);
 
         let mut probe = client.clone();
         // A MaGMA dart reported by the car's owner is known here too, and runs out.
@@ -13173,6 +13298,81 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn wave342_the_key_waits_for_the_arm_as_well() {
+        let Some(mut sim) = load_test_session("m10") else {
+            return;
+        };
+        let cmd = PlayerCommand {
+            fire_in_car_handgun: true,
+            in_car_handgun_yaw: std::f32::consts::FRAC_PI_2,
+            ..Default::default()
+        };
+        let fired = |e: &SimEvent| matches!(e, SimEvent::WeaponFired { .. });
+        let wait = (0..80).position(|_| sim.step(FIXED_DT, &cmd).iter().any(fired));
+        assert!(wait.is_some_and(|t| (50..60).contains(&t)), "{wait:?}");
+    }
+
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn wave342_the_shots_of_other_players_are_heard() {
+        let Some(mut sim) = load_test_session("m01") else {
+            return;
+        };
+        sim.set_local_peer_id(Some(42));
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        let at = sim.vehicles[0].position + Vec3::Y * 30.;
+        sim.spawn_remote_decoy(7, true, at, Vec3::ZERO);
+        let prop = sim.world.breakables[0].prop_id;
+        sim.hear_remote_prop_broken(prop, Vec3::X * 9.);
+        let heard = sim.step(FIXED_DT, &PlayerCommand::default());
+        let count = |what: fn(&SimEvent) -> bool| heard.iter().filter(|e| what(e)).count();
+        assert_eq!(
+            count(|e| matches!(e, SimEvent::CountermeasureDeployed { .. })),
+            1
+        );
+        assert_eq!(count(|e| matches!(e, SimEvent::PropBroken { .. })), 1);
+        assert!(sim.broken_by_peer(prop));
+        assert!(
+            !sim.step(FIXED_DT, &PlayerCommand::default())
+                .iter()
+                .any(|e| {
+                    matches!(
+                        e,
+                        SimEvent::PropBroken { .. } | SimEvent::CountermeasureDeployed { .. }
+                    )
+                })
+        );
+    }
+
+    #[test]
+    fn wave342_the_lower_number_keeps_the_spawn_point() {
+        let vfs = i82_vfs::MemoryOverlayProvider::new();
+        let (level, ground) = (MsaLevel::default(), flat_terrain());
+        let mut sim = SimSession::from_arena("empty", &level, ground, &vfs, None);
+        sim.set_local_peer_id(Some(42));
+        sim.world.spawn_points = vec![world::SpawnPoint {
+            position: Vec3::X * 200.,
+            rotation: Quat::IDENTITY,
+            team: 0,
+        }];
+        sim.vehicles[0].regen = Some(RegenRequest::default());
+        let claims = |sim: &mut SimSession| {
+            let events = sim.step(FIXED_DT, &PlayerCommand::default());
+            let ours = |e: &&SimEvent| matches!(e, SimEvent::SpawnClaimed { marker: 0, .. });
+            events.iter().filter(ours).count()
+        };
+        // Said at once, and not again within half a second.
+        assert_eq!((claims(&mut sim), claims(&mut sim)), (1, 0));
+        let sends = |sim: &SimSession| sim.vehicles[0].regen.as_ref().unwrap().sends;
+        sim.spawn_claimed_elsewhere(43, 0);
+        sim.spawn_claimed_elsewhere(41, 1);
+        assert_eq!(sends(&sim), 1);
+        sim.spawn_claimed_elsewhere(41, 0);
+        assert_eq!(sends(&sim), 0);
+    }
+
+    #[test]
     fn wave107_reservation_rechecks_team_and_occupancy_before_third_send() {
         let vfs = i82_vfs::MemoryOverlayProvider::new();
         let mut world = SimWorld::from_arena("empty", &MsaLevel::default(), flat_terrain(), &vfs);
@@ -15662,6 +15862,7 @@ Springs = 0
         let fire_with_yaw = |sess: &mut SimSession, yaw: f32| -> Vec3 {
             sess.projectiles.clear();
             sess.pedestrian.handgun_cooldown = 0.0;
+            sess.window_arm = (yaw.signum(), pedestrian::ARM_OUT);
             let cmd = PlayerCommand {
                 fire_in_car_handgun: true,
                 in_car_handgun_yaw: yaw,

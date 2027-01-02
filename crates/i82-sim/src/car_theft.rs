@@ -50,9 +50,15 @@ impl SimSession {
             || self.remote_vehicle_ids.contains(&car)
             || self.waits_for_car()
             || !v.is_active()
-            || v.up().y < 0.
-            || at_door.entry_door(v, &self.world).is_none()
+            || !v.carjack_allowed
         {
+            return false;
+        }
+        let Some((_, sign)) = at_door.entry_door(v, &self.world) else {
+            return false;
+        };
+        if v.up().y < 0. {
+            self.turn_over(vi, sign);
             return false;
         }
         if vi == 0 {
@@ -63,6 +69,23 @@ impl SimSession {
         }
         self.trade_cars(by, car);
         true
+    }
+
+    /// 0x1009cbb7-0x1009cd25: a car on its roof is pushed back onto its wheels and loses its
+    /// driver, and the walker outside stays on foot.
+    fn turn_over(&mut self, vi: usize, sign: f32) {
+        if vi != 0 {
+            let (id, at) = (self.vehicles[vi].id, self.vehicles[vi].objective_position());
+            self.mode_runtime.remove_objective_holder(id, Some(at));
+            self.throw_out_driver(vi);
+        } else if self.player_control != ControlMode::OnFoot && !self.exit_to_pedestrian(true) {
+            return;
+        }
+        let car = &mut self.vehicles[vi];
+        PedestrianState::push_from_door(car, sign);
+        let position = car.position;
+        // The request comes in between two steps, and a step starts with an empty list.
+        (self.pending_cheats.events).push(SimEvent::VehiclePushed { position });
     }
 
     /// The owner has answered. Every machine in the room but the owner's calls this.
@@ -228,6 +251,54 @@ mod tests {
         assert!(!ben.is_stale_state(ANN, true));
         // The car is gone, so a second request finds the bus 40 m off.
         assert!(!ben.answer_car_request(ANN, id));
+    }
+
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn wave342_a_walker_tips_another_players_car() {
+        // Ben lies on his roof, and Ann stands at his door.
+        let Some(mut ben) = machine(BEN, ANN) else {
+            return;
+        };
+        let car = &mut ben.vehicles[0];
+        car.velocity = Vec3::ZERO;
+        car.position.y += 1.;
+        car.rotation *= Quat::from_rotation_z(std::f32::consts::PI);
+        let (id, stock) = (car.id, car.spec.vdf_file.clone());
+        let door = car.position + car.rotation * car.spec.ped_door_local;
+        let to_car = car.position - door;
+        walker(&mut ben, ANN, door, to_car.x.atan2(to_car.z));
+        // The answer is no, because the car stays Ben's, but Ben is out and it rolls over.
+        assert!(!ben.answer_car_request(ANN, id));
+        assert_eq!(ben.player_control, ControlMode::OnFoot);
+        assert_eq!(ben.vehicles[0].spec.vdf_file, stock);
+        assert!(ben.vehicles[0].angular_velocity.length() > 2.);
+        let heard = ben.step(FIXED_DT, &PlayerCommand::default());
+        let pushed = |e: &SimEvent| matches!(e, SimEvent::VehiclePushed { .. });
+        assert!(heard.iter().any(pushed));
+
+        // Ann's machine asks Ben's instead of moving the car itself.
+        let Some(mut ann) = machine(ANN, BEN) else {
+            return;
+        };
+        ann.force_exit_to_pedestrian();
+        let theirs = ann.vehicles[0].position + Vec3::new(30., 1., 0.);
+        let car = &mut ann.vehicles[1];
+        car.position = theirs;
+        car.rotation = Quat::from_rotation_z(std::f32::consts::PI);
+        car.occupied = true;
+        let door = theirs + car.rotation * car.spec.ped_door_local;
+        let to_car = theirs - door;
+        ann.pedestrian.position = door;
+        ann.pedestrian.yaw = to_car.x.atan2(to_car.z);
+        ann.interaction_delay = 0.;
+        let press = PlayerCommand {
+            toggle_exit_enter: true,
+            ..Default::default()
+        };
+        let asked = ann.step(FIXED_DT, &press);
+        assert!((asked.iter()).any(|e| matches!(e, SimEvent::CarWanted { car_id: BEN })));
+        assert!(!asked.iter().any(pushed));
     }
 
     #[test]

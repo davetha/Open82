@@ -851,9 +851,11 @@ impl PedestrianState {
     // successful door supplies a fixed push sign, even in overlapping reach.
     pub(crate) fn entry_door(&self, car: &VehicleState, world: &SimWorld) -> Option<(f32, f32)> {
         let to_car = car.position - self.position;
+        // The place beside the UFO's wide hull lies on the 10 m line itself.
+        let reach = (car.spec.ped_door_local.x.abs() + 1.8).max(10.);
         if self.health <= 0.
             || car.velocity.length_squared() > 25.
-            || to_car.with_y(0.).length_squared() > 100.
+            || to_car.with_y(0.).length_squared() > reach * reach
         {
             return None;
         }

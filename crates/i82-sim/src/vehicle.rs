@@ -1471,6 +1471,11 @@ impl VehicleState {
         }
     }
 
+    /// 0x1005610b: halfway through a repair the car is gone and only its glow is left.
+    pub fn regen_glow_alone(&self) -> bool {
+        (self.regen.as_ref()).is_some_and(|r| !r.from_ped && !r.from_wreck && r.age >= 0.4)
+    }
+
     pub(crate) fn seeker_powered(&self) -> bool {
         self.is_active() && self.occupied && self.engine_powered()
     }
@@ -2552,6 +2557,26 @@ impl VehicleState {
         self.bot_weapon_bursts.clear();
     }
 
+    /// Lifts the car to another place, facing `toward`, with all its damage.
+    pub(crate) fn put_down(&mut self, pos: Vec3, toward: Vec3) {
+        let damage = (
+            self.armor,
+            self.internal,
+            self.internal_damage,
+            self.wheel_blown,
+        );
+        let way = toward - pos;
+        self.reset_at(pos, Quat::from_rotation_y(way.x.atan2(way.z)));
+        (
+            self.armor,
+            self.internal,
+            self.internal_damage,
+            self.wheel_blown,
+        ) = damage;
+        self.bot_path.clear();
+        self.bot_path_timer = 0.;
+    }
+
     pub fn reset_at(&mut self, pos: Vec3, rot: Quat) {
         self.horn_time = 0.;
         let (yaw, pitch, roll) = vehicle_angles(rot);
@@ -3007,7 +3032,7 @@ fn step_special_chassis(
             ev.contact = Some((prop, contact, damage));
         }
         if damage > 0. && hit.normal.y.abs() < 0.7 {
-            v.dent(contact, -hit.normal);
+            v.crush(contact, -hit.normal, damage);
             if let Some(id) = prop {
                 ev.structure_hit = Some((id, damage, -hit.normal));
             }
@@ -4401,7 +4426,8 @@ fn integrate_vehicle(
                     ev.contact = Some((prop, contact_pt, damage));
                 }
                 if damage > 0. {
-                    v.dent(contact_pt + hit.push_out, -hit.normal);
+                    let share = if bumper { 0.2 * damage } else { damage };
+                    v.crush(contact_pt + hit.push_out, -hit.normal, share);
                 }
                 // 0x101d0395 / 0x101d1b14. The opposite actor gets the
                 // original contact normal and the bumper multiplier, once.
@@ -4942,9 +4968,6 @@ pub(crate) fn resolve_vehicle_contact(
             let base_dmg = impact_damage(effective);
             contact.damage = base_dmg;
             if base_dmg > 0. {
-                // Retail tests the unsplit damage on pass zero for both cars.
-                a.crush(p_contact, n, base_dmg);
-                b.crush(p_contact, -n, base_dmg);
                 // 0x101d020c/1b stores each split before applying
                 // either bumper. Both independent cones can pass.
                 contact.damage_a = base_dmg * (inv_a / inv_sum);
@@ -4959,6 +4982,9 @@ pub(crate) fn resolve_vehicle_contact(
                     contact.damage_b *= 0.2;
                     contact.damage_a *= 3.;
                 }
+                // Each body bends by its own share (0x101d1772, 0x101d1ed0).
+                a.crush(p_contact, n, contact.damage_a);
+                b.crush(p_contact, -n, contact.damage_b);
             }
         }
     }

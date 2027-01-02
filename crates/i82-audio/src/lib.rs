@@ -788,6 +788,7 @@ pub fn event_audio_cue_with_pos_opts_for(
             ..
         }
         | SimEvent::CarWanted { .. }
+        | SimEvent::SpawnClaimed { .. }
         | SimEvent::BulletDust { .. }
         | SimEvent::HeavySpark { .. }
         | SimEvent::LarsImpact { .. } => None,
@@ -841,6 +842,15 @@ pub fn event_audio_cue_with_pos_opts_for(
             Some(*position),
         )),
         SimEvent::DamageAlarm => Some(("ckalarm1.wav".to_string(), RETAIL_DEFAULT_VOL, 0.05, None)),
+        // 0x1014189d
+        SimEvent::SeekerAlarm { shielded } => {
+            let wav = if *shielded {
+                "alrmshld.wav"
+            } else {
+                "clockon2.wav"
+            };
+            Some((wav.to_string(), RETAIL_DEFAULT_VOL, 0.05, None))
+        }
         // 0x10094830..0x100949da
         SimEvent::TargetKey { found } => {
             let wav = if *found { "wpselect.wav" } else { "notfit.wav" };

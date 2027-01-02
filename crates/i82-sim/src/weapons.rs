@@ -1647,12 +1647,22 @@ pub enum SimEvent {
     },
     /// The worst flashing damage lamp on the player's dashboard came on.
     DamageAlarm,
+    /// Somebody's seeker lamp on the player's dashboard came on. It sounds otherwise behind the
+    /// matching shield.
+    SeekerAlarm {
+        shielded: bool,
+    },
     /// A target key was pressed.
     TargetKey {
         found: bool,
     },
     DriverEjected {
         vehicle_id: u32,
+    },
+    /// A driver of this machine is promised the spawn marker `marker`.
+    SpawnClaimed {
+        vehicle_id: u32,
+        marker: u32,
     },
     /// The player on foot asks for another player's car.
     CarWanted {

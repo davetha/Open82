@@ -4439,11 +4439,6 @@ fn cinematic_view(
     (eye, eye + rot * dir * 10.)
 }
 
-// The cockpit's missile lamps: blinking while being locked on to, steady with one in the air.
-fn seeker_lamp_on(warning: u8, t: f32) -> bool {
-    warning >= 2 || ((t / 0.2) as u32).is_multiple_of(2)
-}
-
 /// `clear` becomes the room between the car and a camera behind it, see `from_above_left`.
 fn chase_camera_pose_from_sim(sim_res: &ActiveSim, clear: &mut f32) -> (Vec3, Vec3) {
     let sim = &sim_res.session;
@@ -5351,7 +5346,9 @@ pub fn step_simulation_system(
                     keys.just_pressed(kb.target_friendly) || act("target_friendly");
                 // On a pad, A while looking out of the side window is the pistol.
                 let pad_handgun = look_x.abs() > 0.5 && sim_res.gamepad_input.is_some_and(|g| g.4);
-                cmd.fire_in_car_handgun = keys.pressed(kb.handgun) || pad_handgun;
+                // 0x1007bd00: the pistol only comes out of a side window.
+                let aside = (sim_res.look_yaw_offset.abs() - std::f32::consts::FRAC_PI_2).abs();
+                cmd.fire_in_car_handgun = (keys.pressed(kb.handgun) || pad_handgun) && aside < 1e-5;
                 cmd.vehicle.fire &= !pad_handgun;
                 cmd.in_car_handgun_yaw = sim_res.look_yaw_offset;
                 cmd.target_view = sim_res.cam_mode == CameraMode::Target;
@@ -5899,13 +5896,21 @@ pub fn step_simulation_system(
                     SimEvent::MissionResult { succeeded, quip } => {
                         push_mission_result(*succeeded, quip.clone());
                     }
+                    SimEvent::SpawnClaimed { vehicle_id, marker } => {
+                        queue_outbound_mp_json(format!(
+                            "{{\"type\":\"claim_spawn\",\"car_id\":{},\"marker\":{marker}}}",
+                            sim_res.session.to_wire_vid(*vehicle_id)
+                        ));
+                    }
                     SimEvent::CarWanted { car_id } => {
                         queue_outbound_mp_json(format!(
                             "{{\"type\":\"take_car\",\"car_id\":{}}}",
                             sim_res.session.to_wire_vid(*car_id)
                         ));
                     }
-                    SimEvent::PropBroken { prop_id, .. } => {
+                    SimEvent::PropBroken { prop_id, .. }
+                        if !sim_res.session.broken_by_peer(*prop_id) =>
+                    {
                         let vel = sim_res
                             .session
                             .world
@@ -5939,6 +5944,10 @@ pub fn step_simulation_system(
         step_events.extend(evs);
         sim_res.accumulator -= FIXED_DT;
         first_substep = false;
+    }
+    // 0x10149495: the dashboard is silent in the camera that watches from outside.
+    if sim_res.cam_mode == CameraMode::Cinematic {
+        step_events.retain(|e| !matches!(e, SimEvent::DamageAlarm | SimEvent::SeekerAlarm { .. }));
     }
 
     let driver = sim_res
@@ -6598,7 +6607,7 @@ pub fn step_simulation_system(
     let (eng_wav_opt, rpm_val, eng_run_val, on_foot_val) =
         if let Some(pidx) = sim_res.session.player_vehicle_index() {
             let v = &sim_res.session.vehicles[pidx];
-            if player_engine_loop_active(v, sim_res.cranking_active) {
+            if player_engine_loop_active(v) {
                 (
                     Some(engine_wav_for_tier(
                         v.spec.engine_tier,
@@ -7008,6 +7017,10 @@ pub fn step_simulation_system(
                 let mix = audio_bank.as_deref().map_or(1.0, |b| b.volume_scale(wav));
                 voices_buf.push(("lock".to_string(), wav.to_string(), 1.0, 0.5 * mix, 0.0));
             }
+            for (key, wav) in alarm_tones(&sim_res) {
+                let mix = audio_bank.as_deref().map_or(1.0, |b| b.volume_scale(wav));
+                voices_buf.push((key.to_string(), wav.to_string(), 1.0, 0.5 * mix, 0.0));
+            }
         }
         let mut voices_json = String::from("[");
         for (i, (id, wav, pitch, vol, pan)) in voices_buf.iter().enumerate() {
@@ -7309,6 +7322,16 @@ pub fn step_simulation_system(
             if let Some(wav) = lock_tone(&sim_res.session) {
                 let tone = WorldLoopVoice {
                     key: "lock".to_string(),
+                    wav: wav.to_string(),
+                    pitch: 1.0,
+                    vol: 0.6,
+                    pan: None,
+                };
+                native_loops.insert(0, tone);
+            }
+            for (key, wav) in alarm_tones(&sim_res) {
+                let tone = WorldLoopVoice {
+                    key: key.to_string(),
                     wav: wav.to_string(),
                     pitch: 1.0,
                     vol: 0.6,
@@ -8281,7 +8304,7 @@ pub fn sync_sim_visuals_system(
                 seen_vids.insert(v.id, entity);
                 continue;
             }
-            visibility.set_if_neq(if v.mission_hidden {
+            visibility.set_if_neq(if v.mission_hidden || v.regen_glow_alone() {
                 Visibility::Hidden
             } else {
                 Visibility::Inherited
@@ -8372,7 +8395,7 @@ pub fn sync_sim_visuals_system(
                         &mut commands,
                         entity,
                         sim_res.arena_root,
-                        (car, v.velocity, v.id),
+                        (car, v.id),
                         floor,
                     );
                 }
@@ -8400,7 +8423,9 @@ pub fn sync_sim_visuals_system(
                     let roll = (v.id.wrapping_mul(31) ^ (ci as u32 + 1).wrapping_mul(7919))
                         .wrapping_mul(1_664_525);
                     let scatter = |shift: u32| ((roll >> shift) & 0xff) as f32 / 127.5 - 1.0;
-                    let radial = (cpos - v.position).normalize_or(Vec3::new(a.cos(), 0.6, a.sin()));
+                    // 0x1006934d: the panel's place on the car, whichever way the car points.
+                    let radial = (v.rotation.conjugate() * (cpos - v.position))
+                        .normalize_or(Vec3::new(a.cos(), 0.6, a.sin()));
                     // Retail 0x1006923b..0x10069453: 10s lifetime, full parent velocity,
                     // ~5 m/s radial direction + upward scatter up to 15 m/s + spin up to 2π rad/s.
                     commands.entity(cent).insert(FlyingDebris {
@@ -8413,7 +8438,7 @@ pub fn sync_sim_visuals_system(
                             ),
                         angular_velocity: Vec3::new(
                             a.cos() * std::f32::consts::TAU,
-                            std::f32::consts::PI,
+                            scatter(20) * std::f32::consts::TAU,
                             a.sin() * std::f32::consts::TAU,
                         ),
                         age: 0.0,
@@ -9001,6 +9026,7 @@ pub fn sync_cockpit_lamps_system(
     let pv = sim.vehicles.iter().find(|v| v.is_player && !v.destroyed);
     let t = time.elapsed_secs();
     let damage = sim.damage_lamps();
+    let seeker = sim.seeker_lamps();
 
     for (lamp, mat_handle, mut vis) in &mut lamp_q {
         if !in_cockpit {
@@ -9016,12 +9042,8 @@ pub fn sync_cockpit_lamps_system(
                 v.threats.acid_timer > 0.0 || v.threats.oil_slick_timer > 0.0
             }
             i82_render::CockpitLampKind::Fire => v.threats.fire_timer > 0.0,
-            i82_render::CockpitLampKind::Heat => {
-                v.threats.ir_lock && seeker_lamp_on(v.threats.warnings[1], t)
-            }
-            i82_render::CockpitLampKind::Radar => {
-                v.threats.radar_lock && seeker_lamp_on(v.threats.warnings[0], t)
-            }
+            i82_render::CockpitLampKind::Heat => v.threats.ir_lock && seeker[1],
+            i82_render::CockpitLampKind::Radar => v.threats.radar_lock && seeker[0],
             i82_render::CockpitLampKind::Transmission => damage[0],
             i82_render::CockpitLampKind::Engine => damage[1],
             i82_render::CockpitLampKind::Suspension => damage[2],
@@ -9031,9 +9053,11 @@ pub fn sync_cockpit_lamps_system(
         // dark yellow. The pictures are grey, the colour comes from here (0x101417e1).
         vis.set_if_neq(Visibility::Inherited);
         use i82_render::CockpitLampKind as Lamp;
+        // Orange behind the matching shield.
+        let locking = |shielded| Color::srgb(1.0, if shielded { 0.251 } else { 1.0 }, 0.0);
         let color = match lamp.kind {
-            Lamp::Heat if lit && v.threats.warnings[1] < 2 => Color::srgb(1.0, 1.0, 0.0),
-            Lamp::Radar if lit && v.threats.warnings[0] < 2 => Color::srgb(1.0, 1.0, 0.0),
+            Lamp::Heat if lit && v.threats.warnings[1] < 2 => locking(v.spec.shields.heat_shield),
+            Lamp::Radar if lit && v.threats.warnings[0] < 2 => locking(v.spec.shields.radar_shield),
             _ if lit => Color::srgb(1.0, 0.0, 0.0),
             Lamp::Acid | Lamp::Fire | Lamp::Heat | Lamp::Radar => Color::srgb(0.5, 0.45, 0.0),
             _ => Color::srgb(0.55, 0.0, 0.03),
@@ -9382,6 +9406,25 @@ pub fn sync_hand_light_system(
 #[derive(Component)]
 pub struct HandLight;
 
+/// The colour a car flashes in for 2.5 s after a shield stopped a hit (0x1005d125, 0x101cb160).
+/// The missile shields have none.
+fn shield_tint(v: &i82_sim::vehicle::VehicleState) -> Vec3 {
+    const DIM: f32 = 63. / 255.;
+    let colors = [
+        (4, Vec3::new(1., DIM, DIM)),
+        (2, Vec3::new(DIM, 1., DIM)),
+        (5, Vec3::new(DIM, DIM, 1.)),
+        (6, Vec3::ONE),
+    ];
+    colors
+        .into_iter()
+        .map(|(shield, color)| {
+            let left = (v.shield_flash_timers[shield] / 2.5).clamp(0., 1.);
+            color * (191. * left).trunc() / 255.
+        })
+        .sum()
+}
+
 /// Retail `CAR::Render` (`0x10055ff3..0x10056119` -> `0x10055360`) additive BDY glow shell
 /// pulsed in RGB `(255, 207, 239)` over `0.8 s` (`0.0..0.4 s` ramp up, `0.4..0.8 s` fade down)
 /// whenever a vehicle enters a `Regen_Object` pad.
@@ -9396,22 +9439,37 @@ pub fn sync_regen_glow_system(
         return;
     };
     let sim = &sim_res.session;
+    let inside =
+        sim_res.cam_mode == CameraMode::Interior && sim.player_control != ControlMode::OnFoot;
     let ent_to_vid: HashMap<Entity, u32> =
         veh_vis_q.iter().map(|(e, v)| (e, v.vehicle_id)).collect();
     for (parent, glow, mut vis) in &mut glow_q {
-        let frac = ent_to_vid
+        let car = ent_to_vid
             .get(&parent.parent())
-            .and_then(|vid| sim.vehicles.iter().find(|v| v.id == *vid))
-            .map(i82_sim::vehicle::VehicleState::regen_glow_fraction)
-            .unwrap_or(0.0);
-        if frac > 0.001 {
-            vis.set_if_neq(Visibility::Inherited);
+            .and_then(|vid| sim.vehicles.iter().find(|v| v.id == *vid));
+        let frac = car.map_or(0., |v| v.regen_glow_fraction());
+        // Nobody sees the outside of the car they sit in.
+        let shields = (car.filter(|v| !(inside && v.is_player) && !v.regen_glow_alone()))
+            .map_or(Vec3::ZERO, shield_tint);
+        if frac > 0.001 || shields != Vec3::ZERO {
+            // The glow goes on when the car inside it is gone.
+            vis.set_if_neq(Visibility::Visible);
             if let Some(mut mat) = materials.get_mut(&glow.material) {
-                mat.base_color = Color::srgb(frac, (207.0 / 255.0) * frac, (239.0 / 255.0) * frac);
+                // 0x10056098: alpha and red and green follow the pulse, blue stays full.
+                let (red, green) = (207.0 / 255.0 * frac, 239.0 / 255.0 * frac);
+                let glow = Vec3::new(red, green, 1.) * frac + shields;
+                mat.base_color = Color::srgb(glow.x, glow.y, glow.z);
             }
             if let Ok((mut pl, mut lvis)) = light_q.get_mut(glow.light) {
-                pl.intensity = 180_000.0 * frac;
-                lvis.set_if_neq(Visibility::Inherited);
+                let intensity = 180_000.0 * frac;
+                if pl.intensity != intensity {
+                    pl.intensity = intensity;
+                }
+                lvis.set_if_neq(if frac > 0.001 {
+                    Visibility::Visible
+                } else {
+                    Visibility::Hidden
+                });
             }
         } else {
             vis.set_if_neq(Visibility::Hidden);
@@ -10278,6 +10336,14 @@ fn animate_hidden_chassis_rig_system(
     parents_q: Query<&ChildOf>,
     veh_vis_q: Query<&SimVehicleVisual>,
     mut rotor_q: Query<(&ChildOf, &VehicleRotorBlade, &mut Transform), Without<VehicleRobotLimb>>,
+    mut drill_q: Query<
+        (&i82_render::VehicleDrill, &mut Transform),
+        (
+            Without<VehicleRotorBlade>,
+            Without<VehicleRobotLimb>,
+            Without<VehicleRobotFoot>,
+        ),
+    >,
     mut limb_q: Query<
         (&ChildOf, &mut VehicleRobotLimb, &mut Transform),
         Without<VehicleRotorBlade>,
@@ -10302,6 +10368,9 @@ fn animate_hidden_chassis_rig_system(
         }
     };
 
+    for (drill, mut tf) in &mut drill_q {
+        *tf = drill.pose(t);
+    }
     for (parent, blade, mut tf) in &mut rotor_q {
         let alive = active_sim
             .as_deref()
@@ -10423,7 +10492,7 @@ pub fn sync_bunker_visuals_system(
                     &mut commands,
                     entity,
                     sim_res.arena_root,
-                    (hulk_tf, Vec3::ZERO, bv.prop_id),
+                    (hulk_tf, bv.prop_id),
                     floor.height,
                 );
             }
@@ -12461,7 +12530,9 @@ pub fn sync_remote_pedestrians_system(
             car.map_or(0, |v| v.team),
             sim.local_peer_id.unwrap_or_default(),
         );
-        if shown.0 != figure {
+        // Nobody changes clothes because the connection is gone.
+        let known = sim.local_peer_id.is_some() || car.is_some_and(|v| v.team > 0);
+        if known && shown.0 != figure {
             shown.0 = figure;
             let mut textures = arena_textures(render_cfg.as_deref(), sim.world.weather);
             let spawned = vfs
@@ -13367,7 +13438,7 @@ impl Plugin for RearViewMirrorPlugin {
         app.insert_resource(RearViewMirrorEnabled(false))
             .add_systems(PostStartup, spawn_rear_view_mirror)
             .add_systems(Update, sync_rear_view_mirror.after(sync_sky_to_camera))
-            .add_systems(Update, light_rear_view_mirror);
+            .add_systems(Update, (light_rear_view_mirror, light_water_reflections));
 
         // The browser handles N alongside the Options checkbox so both persist identically.
         #[cfg(not(target_arch = "wasm32"))]
@@ -13842,6 +13913,30 @@ fn light_rear_view_mirror(
                 commands.entity(mirror).insert(sky.env_map.clone());
             }
             (None, Some(_)) => {
+                commands.entity(mirror).remove::<EnvironmentMapLight>();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// With the sky light of the main view, the water's mirror view draws with the same shaders. Without
+/// it every browser stood still for seconds to build them when the first water came into sight.
+fn light_water_reflections(
+    mut commands: Commands,
+    main: Query<Option<&EnvironmentMapLight>, (With<FlyCamera>, Without<WaterReflectionCamera>)>,
+    mirrors: Query<(Entity, Option<&EnvironmentMapLight>), With<WaterReflectionCamera>>,
+) {
+    let Ok(want) = main.single() else {
+        return;
+    };
+    let look = |l: &EnvironmentMapLight| (l.specular_map.id(), l.diffuse_map.id(), l.intensity);
+    for (mirror, lit) in &mirrors {
+        match want {
+            Some(sky) if lit.map(look) != Some(look(sky)) => {
+                commands.entity(mirror).insert(sky.clone());
+            }
+            None if lit.is_some() => {
                 commands.entity(mirror).remove::<EnvironmentMapLight>();
             }
             _ => {}
@@ -15440,6 +15535,7 @@ mod wasm_entry {
             "regen.wav",
             "clockon2.wav",
             "clockon3.wav",
+            "alrmshld.wav",
             "gearwalk.wav",
             "pfx_wtrail.tga",
             "pfxpaint.tga",
@@ -16208,7 +16304,7 @@ mod wasm_entry {
                     }
                     WasmBridgeCmd::RemoteBreakProp { prop_id, velocity } => {
                         if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
-                            sim.session.apply_remote_prop_broken(prop_id, velocity);
+                            sim.session.hear_remote_prop_broken(prop_id, velocity);
                         } else {
                             // M3: defer broken_props received during async arena switch until new arena spawns
                             loader.pending_mp.broken_props.push((prop_id, velocity));
@@ -18219,6 +18315,20 @@ fn head_turn(sim: &ActiveSim) -> f32 {
     }
 }
 
+/// Alarms that sound for as long as they last (0x1014947f), as (voice, sound).
+fn alarm_tones(sim: &ActiveSim) -> Vec<(&'static str, &'static str)> {
+    if sim.cam_mode == CameraMode::Cinematic {
+        return Vec::new();
+    }
+    let names = [("missile", "clockon3.wav"), ("burning", "ckalarm1.wav")];
+    let on = sim.session.alarm_tones();
+    names
+        .into_iter()
+        .zip(on)
+        .filter_map(|(n, on)| on.then_some(n))
+        .collect()
+}
+
 fn lock_tone(sim: &SimSession) -> Option<&'static str> {
     let car = &sim.vehicles[sim.player_vehicle_index()?];
     if !car.is_active() {
@@ -18287,8 +18397,8 @@ fn car_noises(sim: &SimSession, ear: Vec3, right: Vec3) -> Vec<(String, &'static
     out
 }
 
-fn player_engine_loop_active(v: &i82_sim::vehicle::VehicleState, cranking: bool) -> bool {
-    v.engine_running && v.is_active() && !cranking
+fn player_engine_loop_active(v: &i82_sim::vehicle::VehicleState) -> bool {
+    v.engine_running && v.is_active()
 }
 
 fn resolve_ignition_transition_wav(
@@ -21982,13 +22092,12 @@ Vehicle_Data {
             Quat::IDENTITY,
         );
         veh.engine_running = true;
-        assert!(player_engine_loop_active(&veh, false));
-        assert!(!player_engine_loop_active(&veh, true));
+        assert!(player_engine_loop_active(&veh));
         veh.destroyed = true;
-        assert!(!player_engine_loop_active(&veh, false));
+        assert!(!player_engine_loop_active(&veh));
         veh.destroyed = false;
         veh.mission_hidden = true;
-        assert!(!player_engine_loop_active(&veh, false));
+        assert!(!player_engine_loop_active(&veh));
     }
 
     #[test]

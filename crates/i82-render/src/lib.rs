@@ -553,6 +553,21 @@ pub struct VehicleRotorBlade {
     pub base_rotation: Quat,
 }
 
+/// The drill on Rank's car, which turns from the start and for ever (0x1013ebb7).
+#[derive(Component, Debug, Clone)]
+pub struct VehicleDrill {
+    pub holder: Mat4,
+    pub base: Transform,
+    pub clip: SbxAnimClip,
+}
+
+impl VehicleDrill {
+    pub fn pose(&self, seconds: f32) -> Transform {
+        let local = model::sample_sbx_clip(&self.clip, seconds, self.base);
+        model::safe_transform_from_mat4(self.holder * local.to_matrix())
+    }
+}
+
 /// The turntable of a bunker, or the arms on it that hold the guns. The carriage stands still.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BunkerTurret {

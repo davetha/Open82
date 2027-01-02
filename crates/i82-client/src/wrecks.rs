@@ -118,14 +118,19 @@ pub fn throw_wheel(
 ) {
     let seed = id.wrapping_mul(31) ^ (wheel.wheel_index as u32 + 1).wrapping_mul(7919);
     let part = |shift: u32| ((seed.wrapping_mul(1_664_525) >> shift) & 0xff) as f32 / 255.0;
-    let out = (car.rotation * Vec3::X * wheel.base_pos.x).normalize_or(Vec3::X);
+    // 0x10068a34: sideways, up and a little along the car as it lies, also upside down.
+    let out = Vec3::new(
+        wheel.base_pos.x.signum() * part(16) * 10.0,
+        part(8) * 15.0,
+        part(0) * 2.0 - 1.0,
+    );
+    let spin = Vec3::new(part(4), part(12), part(20)) * 2.0 - 1.0;
     commands.entity(entity).remove::<VehicleWheel>().insert((
         car * *tf,
         ChildOf(arena),
         FlyingDebris {
-            velocity: speed + out * (part(16) * 10.0) + Vec3::Y * (part(8) * 15.0),
-            angular_velocity: Vec3::new(part(4), part(12) - 0.5, part(20) - 0.5)
-                * std::f32::consts::TAU,
+            velocity: speed + car.rotation * out,
+            angular_velocity: spin * std::f32::consts::TAU,
             age: 0.0,
             max_age: 5.0,
             floor_y,
@@ -136,13 +141,14 @@ pub fn throw_wheel(
     ));
 }
 
-/// 0x101cc370, 0x101c91a0: every mounted weapon flies off for 10 seconds, without fire.
+/// 0x101cc370, 0x101c91a0: every mounted weapon flies off for 10 seconds, without fire and
+/// without the speed of the car (0x101c92b1).
 /// Has to be called before the old model is despawned.
 pub fn throw_weapons(
     commands: &mut Commands,
     model: Entity,
     arena: Entity,
-    (car, speed, id): (Transform, Vec3, u32),
+    (car, id): (Transform, u32),
     floor_y: f32,
 ) {
     commands.queue(move |world: &mut World| {
@@ -155,7 +161,7 @@ pub fn throw_weapons(
             let on_car = world.get::<Transform>(part).copied().unwrap_or_default();
             let at = car * on_car;
             let out = (at.translation - car.translation).normalize_or(Vec3::Y);
-            let side = car.rotation * Vec3::X * (rand(16) - 0.5) * 10.0;
+            let scatter = Vec3::new(rand(16) * 10.0 - 5.0, rand(8) * 20.0, rand(0) * 10.0 - 5.0);
             world
                 .entity_mut(part)
                 .remove::<(MountedGun, VehicleExteriorBody)>()
@@ -164,8 +170,8 @@ pub fn throw_weapons(
                     Visibility::Inherited,
                     ChildOf(arena),
                     FlyingDebris {
-                        velocity: speed + out * 5.0 + side + Vec3::Y * (rand(8) * 20.0),
-                        angular_velocity: (Vec3::new(rand(4), rand(12), rand(20)) - 0.5)
+                        velocity: out * 5.0 + scatter,
+                        angular_velocity: (Vec3::new(rand(4), rand(12), rand(20)) * 2.0 - 1.0)
                             * std::f32::consts::TAU,
                         age: 0.0,
                         max_age: 10.0,

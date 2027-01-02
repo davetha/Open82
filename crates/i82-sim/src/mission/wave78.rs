@@ -4494,6 +4494,7 @@ fn wave106_handgun() {
     );
     sim.vehicles[0].velocity = Vec3::Z * 14.;
     sim.vehicles[0].rotation = Quat::IDENTITY;
+    sim.window_arm = (1., crate::pedestrian::ARM_OUT);
     sim.step(
         FIXED_DT,
         &PlayerCommand {
