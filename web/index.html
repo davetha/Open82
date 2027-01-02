@@ -132,7 +132,7 @@
     #mobile-controls:not(.is-online) #mc-chat { display: none; }
     #mobile-controls:not(.show-more) .more-only,
     #mobile-controls.show-more #mc-top-actions .mc-btn:not(.more-only):not(#mc-more) { display: none; }
-    #mc-keyboard {
+    #mc-keyboard, #mc-channel {
       position: fixed;
       left: 50%;
       bottom: 14px;
@@ -141,7 +141,10 @@
       padding: 10px 18px;
       display: none;
     }
-    body.is-typing.is-touch #mc-keyboard { display: flex; }
+    #mc-channel { left: calc(50% + 130px); }
+    body.is-typing.is-touch #mc-keyboard, body.is-chatting.is-touch #mc-channel { display: flex; }
+    /* They would cover the first words of the line. */
+    body.is-chatting #mc-steer-track, body.is-chatting #mc-drift { display: none; }
     /* 16px keeps iPhones from zooming in on it. */
     #mc-text {
       position: fixed;
@@ -264,9 +267,10 @@
     </div>
   </div>
   <button id="mc-keyboard" class="mc-btn" type="button">TYPE HERE</button>
+  <button id="mc-channel" class="mc-btn" type="button">CHANNEL</button>
   <input id="mc-text" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="Game text entry">
   <input id="file-picker-dir" type="file" webkitdirectory multiple hidden>
   <input id="file-picker-msa" type="file" accept=".msa,.MSA" hidden>
-  <script type="module" src="./app.js?v=344"></script>
+  <script type="module" src="./app.js?v=345"></script>
 </body>
 </html>

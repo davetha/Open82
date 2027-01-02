@@ -1,5 +1,5 @@
 // Bumping this makes browsers that cached an older build fetch the new one.
-import init, * as wasm from "./pkg/i82_client.js?v=344";
+import init, * as wasm from "./pkg/i82_client.js?v=345";
 
 const canvas = document.getElementById("i82-canvas");
 const splash = document.getElementById("boot-splash");
@@ -972,6 +972,11 @@ function bindTouchKeyboard() {
   // Both, because some phones only raise the keyboard from a finished tap.
   button.addEventListener("click", open);
   button.addEventListener("pointerdown", (e) => e.stopPropagation());
+  // Everybody, the team, or one player.
+  document.getElementById("mc-channel").addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    press("Tab", "Tab");
+  });
   box.addEventListener("input", () => {
     const now = box.value;
     let same = 0;
@@ -991,6 +996,7 @@ function bindTouchKeyboard() {
 
 let touchState = -1;
 function syncTouchLabels() {
+  wasm.set_touch_buttons?.(isTouchDevice);
   const state = wasm.touch_state?.() ?? 0;
   if (state === touchState) return;
   const wasTyping = touchState > 0 && (touchState & 1) !== 0;
@@ -998,6 +1004,7 @@ function syncTouchLabels() {
   const typing = (state & 1) !== 0;
   const foot = (state & 2) !== 0;
   document.body.classList.toggle("is-typing", typing);
+  document.body.classList.toggle("is-chatting", (state & 8) !== 0);
   if (wasTyping && !typing) document.getElementById("mc-text")?.blur();
   mobileOverlay.classList.toggle("on-foot", foot);
   mobileOverlay.classList.toggle("is-online", (state & 4) !== 0);
@@ -1100,14 +1107,15 @@ function bindMobileControls() {
   bindTap("mc-group", "group_weapons");
   bindTap("mc-friend", "target_friendly");
   bindTap("mc-poetry", "poetry");
-  document.getElementById("mc-more")?.addEventListener("click", (e) => {
+  // pointerdown: the browser sends no click while another finger is down.
+  document.getElementById("mc-more")?.addEventListener("pointerdown", (e) => {
     const more = mobileOverlay.classList.toggle("show-more");
     e.currentTarget.textContent = more ? "LESS" : "MORE";
   });
-  document.getElementById("mc-chat")?.addEventListener("click", () => wasm.open_ingame_chat?.());
+  document.getElementById("mc-chat")?.addEventListener("pointerdown", () => wasm.open_ingame_chat?.());
   bindTouchKeyboard();
 
-  document.getElementById("mc-menu")?.addEventListener("click", () => {
+  document.getElementById("mc-menu")?.addEventListener("pointerdown", () => {
     wasm.open_shell_menu?.();
   });
 }
@@ -1506,7 +1514,7 @@ async function main() {
     // Yield one animation frame so the GPU probe + wasm_init breadcrumb paints before WASM compiles.
     await new Promise((resolve) => requestAnimationFrame(resolve));
     const wasmExports = await init({
-      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=344", import.meta.url)),
+      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=345", import.meta.url)),
     });
     window.__open82WasmExports = wasmExports;
     dbgLog("wasm_ready");
