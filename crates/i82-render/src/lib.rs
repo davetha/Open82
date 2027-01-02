@@ -426,6 +426,10 @@ pub struct VehiclePovHandgunRig {
 #[derive(Component, Debug, Clone, Copy)]
 pub struct FirstPersonPedArm;
 
+/// A weapon that sits on a car and flies off when the car blows up.
+#[derive(Component)]
+pub struct MountedWeapon;
+
 #[derive(Component, Debug, Clone, Copy)]
 pub struct VehicleWeaponTurret {
     pub slot_index: usize,

@@ -444,9 +444,13 @@ pub fn spawn_arena(
 
     // Retail A1 (PARITY_AUDIT_WAVE34.md): spawn `.msa` `Light_Object_Header` point lights
     // (m04: 102, m09: 102, t23: 103, t08: 9). Deduplicate tight clusters within 8 m and cap
-    // unshadowed lights (16 on WebGL2 CPU-clustered wasm32, 64 on Native) so dark tunnels glow
+    // unshadowed lights (16 on WebGL2 CPU-clustered wasm32, 128 on Native) so dark tunnels glow
     // without crushing WebGL2 fragment/cluster performance (Wave 220).
-    let max_arena_point_lights: usize = if cfg!(target_arch = "wasm32") { 16 } else { 64 };
+    let max_arena_point_lights: usize = if cfg!(target_arch = "wasm32") {
+        16
+    } else {
+        128
+    };
     let mut placed_lights: Vec<Vec3> = Vec::with_capacity(max_arena_point_lights);
     for light in &msa.lights {
         if placed_lights.len() >= max_arena_point_lights {

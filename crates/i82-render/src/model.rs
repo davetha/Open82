@@ -19,8 +19,8 @@ use crate::realism::{SurfaceClass, SurfaceMaps, flip_tangent_handedness, hdr_lam
 use crate::texture::{TextureCache, TextureRole};
 use crate::{
     AmbientPropAnimNode, BdyUvTriangle, BunkerTurret, CockpitGaugeKind, CockpitLampKind,
-    CockpitReadoutKind, GateAnimNode, HandgunSide, LampKind, RenderError, RenderResult,
-    SbxAnimClip, SbxAnimatedNode, SbxUvAnim, SwitchAnimNode, VehicleCockpitArrow,
+    CockpitReadoutKind, GateAnimNode, HandgunSide, LampKind, MountedWeapon, RenderError,
+    RenderResult, SbxAnimClip, SbxAnimatedNode, SbxUvAnim, SwitchAnimNode, VehicleCockpitArrow,
     VehicleCockpitGauge, VehicleCockpitLamp, VehicleCockpitRadarPanel, VehicleCockpitReadout,
     VehicleCockpitVpit, VehicleCockpitWeaponPanel, VehicleCockpitWindshield, VehicleExteriorBody,
     VehicleHeadlightProjector, VehicleLamp, VehicleMortar, VehiclePaintMesh, VehiclePaintSurface,
@@ -747,6 +747,14 @@ pub fn safe_transform_from_mat4(mat: Mat4) -> Transform {
     }
 }
 
+/// Version 9 models store a color for every corner of every face, in the order of their
+/// texture points. By vertex, the red lamps of the sewers landed on other walls.
+fn corner_color(mesh: &SbxMesh, vertex: usize, uv: usize) -> [u8; 3] {
+    let by_vertex = mesh.vertex_colors.len() == mesh.vertices.len();
+    let at = if by_vertex { vertex } else { uv };
+    mesh.vertex_colors.get(at).copied().unwrap_or([255; 3])
+}
+
 fn build_submesh_with_usage(
     mesh: &SbxMesh,
     faces: &[(usize, &SbxFace)],
@@ -781,11 +789,7 @@ fn build_submesh_with_usage(
             normals.push(norm);
             uvs.push(uv);
             if use_colors {
-                let c = mesh
-                    .vertex_colors
-                    .get(vi)
-                    .copied()
-                    .unwrap_or([255, 255, 255]);
+                let c = corner_color(mesh, vi, uvi);
                 colors.push([
                     c[0] as f32 / 255.0,
                     c[1] as f32 / 255.0,
@@ -1044,12 +1048,12 @@ pub fn build_submesh_subdivided(
                 .unwrap_or([0.0, 0.0]),
         );
 
-        let col_of = |vi: u16| -> Vec4 {
-            let c = mesh
-                .vertex_colors
-                .get(vi as usize)
-                .copied()
-                .unwrap_or([255, 255, 255]);
+        let col_of = |corner: usize| -> Vec4 {
+            let c = corner_color(
+                mesh,
+                face.vertex_indices[corner] as usize,
+                face.uv_indices[corner] as usize,
+            );
             Vec4::new(
                 c[0] as f32 / 255.0,
                 c[1] as f32 / 255.0,
@@ -1057,9 +1061,9 @@ pub fn build_submesh_subdivided(
                 1.0,
             )
         };
-        let c0 = col_of(face.vertex_indices[0]);
-        let c1 = col_of(face.vertex_indices[1]);
-        let c2 = col_of(face.vertex_indices[2]);
+        let c0 = col_of(0);
+        let c1 = col_of(1);
+        let c2 = col_of(2);
 
         // Cubic Bézier PN-Triangle control points
         let b300 = p0;
@@ -1397,6 +1401,59 @@ pub fn composite_vegas_facade_lightmap(
     Some((make_img(base_rgba), make_img(emissive_rgba)))
 }
 
+/// One wall tile is one point of `dplights.bmp` (UV scale 1/32 at `0x1013dcfe`), so each window
+/// belongs to one room, lit or dark. The picture holds this many tiles a side instead of all 32.
+const VEGAS_TILES: usize = 8;
+
+/// The wall with its rooms behind it, and the light of the rooms alone.
+pub fn vegas_rooms(facade_tga: &str, vfs: &dyn VfsProvider) -> Option<(Image, Image)> {
+    let facade = decode_tga(&vfs.read_bytes(facade_tga).ok()?).ok()?;
+    let light = decode_bmp(&vfs.read_bytes("dplights.bmp").ok()?).ok()?;
+    let (fw, fh) = (facade.width as usize, facade.height as usize);
+    let (lw, lh) = (light.width as usize, light.height as usize);
+    if fw * fh * lw * lh == 0 || !facade.has_alpha {
+        return None;
+    }
+    // 0x1013dc3e: this wall has two rows of rooms in a tile.
+    let rows = if facade_tga.eq_ignore_ascii_case("lv_cfac11.tga") {
+        2
+    } else {
+        1
+    };
+    let (w, h) = (fw * VEGAS_TILES, fh * VEGAS_TILES);
+    let mut wall = Vec::with_capacity(w * h * 4);
+    let mut glow = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        let room_y = y * rows / fh % lh;
+        for x in 0..w {
+            let f = (y % fh * fw + x % fw) * 4;
+            let l = (room_y * lw + x / fw % lw) * 4;
+            let solid = facade.rgba8[f + 3] as f32 / 255.0;
+            for c in 0..3 {
+                let behind = light.rgba8[l + c] as f32 * (1.0 - solid);
+                wall.push((facade.rgba8[f + c] as f32 * solid + behind).round() as u8);
+                glow.push(behind.round() as u8);
+            }
+            wall.push(255);
+            glow.push(255);
+        }
+    }
+    let image = |rgba| {
+        crate::texture::build_mipmapped_rgba8_image(
+            w as u32,
+            h as u32,
+            rgba,
+            TextureFormat::Rgba8UnormSrgb,
+            bevy::image::ImageSampler::Descriptor(bevy::image::ImageSamplerDescriptor {
+                address_mode_u: bevy::image::ImageAddressMode::Repeat,
+                address_mode_v: bevy::image::ImageAddressMode::Repeat,
+                ..bevy::image::ImageSamplerDescriptor::linear()
+            }),
+        )
+    };
+    Some((image(wall), image(glow)))
+}
+
 fn prop_roughness(mat: &SbxMaterial) -> f32 {
     let highlight = mat
         .specular
@@ -1527,7 +1584,11 @@ impl StreetLampArt {
         };
         Some(Self {
             quads: LampArt::new(meshes).quads,
-            material: materials.add(glow_material(image, Color::WHITE)),
+            // Ten meters wide: at the strength of a car's lamp it was a white disc.
+            material: materials.add(StandardMaterial {
+                base_color: hdr_lamp(Color::WHITE, 1.1),
+                ..glow_material(image, Color::WHITE)
+            }),
         })
     }
 
@@ -2036,11 +2097,7 @@ fn build_merged_static_buffers(
                 tri_norm[slot] = wn.to_array();
                 tri_uv[slot] = mesh.uvs.get(uvi).copied().unwrap_or([0.0, 0.0]);
                 if any_colors && has_cols {
-                    let c = mesh
-                        .vertex_colors
-                        .get(vi)
-                        .copied()
-                        .unwrap_or([255, 255, 255]);
+                    let c = corner_color(mesh, vi, uvi);
                     tri_col[slot] = [
                         c[0] as f32 / 255.0,
                         c[1] as f32 / 255.0,
@@ -2206,6 +2263,8 @@ pub fn spawn_static_sbx_cached(
         let mut mat_has_depth: Vec<bool> = Vec::with_capacity(model.materials.len());
         let mut mat_uv = Vec::with_capacity(model.materials.len());
 
+        // The detailed buildings take these materials with the walls' own texture scale.
+        let rooms = !textures.realism.detailed_buildings && !is_window;
         for mat in &model.materials {
             let uv_anim_opt = uv_offsets(mat);
             let mat_dedup_key = if uv_anim_opt.is_none() {
@@ -2246,7 +2305,21 @@ pub fn spawn_static_sbx_cached(
             let mut mr_tex: Option<Handle<Image>> = None;
             let mut surface: Option<SurfaceMaps> = None;
             let (tex_handle, has_alpha, normal_tex) = if let Some(tex_name) = &mat.texture_name {
-                if let Some((tga_name, light_name)) = vegas_facade_lightmap(tex_name) {
+                if let Some((wall, glow)) = vegas_facade_lightmap(tex_name)
+                    .filter(|(_, light)| rooms && *light == "dplights.bmp")
+                    .and_then(|(tga, _)| match cache.vegas_lightmaps.get(tga) {
+                        Some(made) => Some(made.clone()),
+                        None => {
+                            let (wall, glow) = vegas_rooms(tga, vfs)?;
+                            let made = (images.add(wall), images.add(glow));
+                            cache.vegas_lightmaps.insert(tga.into(), made.clone());
+                            Some(made)
+                        }
+                    })
+                {
+                    vegas_emissive = Some(glow);
+                    (Some(wall), false, None)
+                } else if let Some((tga_name, light_name)) = vegas_facade_lightmap(tex_name) {
                     let lm_key = format!("{tga_name}:{light_name}");
                     let pair = if let Some(existing) = cache.vegas_lightmaps.get(&lm_key) {
                         Some(existing.clone())
@@ -2454,9 +2527,22 @@ pub fn spawn_static_sbx_cached(
 
         let mut parts: Vec<CachedSbxSubmesh> = Vec::with_capacity(merged_by_mat.len());
         for (mat_idx, node_faces) in merged_by_mat {
-            let Some(bufs) = build_merged_static_buffers(&node_faces) else {
+            let Some(mut bufs) = build_merged_static_buffers(&node_faces) else {
                 continue;
             };
+            let texture = model
+                .materials
+                .get(mat_idx as usize)
+                .and_then(|m| m.texture_name.as_deref());
+            if rooms
+                && texture
+                    .and_then(vegas_facade_lightmap)
+                    .is_some_and(|(tga, _)| cache.vegas_lightmaps.contains_key(tga))
+            {
+                for uv in &mut bufs.uvs {
+                    *uv = uv.map(|c| c / VEGAS_TILES as f32);
+                }
+            }
             let mat_handle = mat_handles
                 .get(mat_idx as usize)
                 .cloned()
@@ -4677,7 +4763,7 @@ pub fn spawn_vehicle_with_cockpit_opt(
                     let half = if left { "H_BUMPERL" } else { "H_BUMPERR" };
                     let own = (model.find_node(half))
                         .map_or(Mat4::IDENTITY, |i| model.world_transform(i).inverse());
-                    spawn_sbx_model(
+                    let part = spawn_sbx_model(
                         commands,
                         Some(car_root),
                         safe_transform_from_mat4(tf.to_matrix() * own),
@@ -4690,6 +4776,7 @@ pub fn spawn_vehicle_with_cockpit_opt(
                         materials,
                         images,
                     )?;
+                    commands.entity(part).insert(MountedWeapon);
                 }
                 continue;
             }
@@ -4748,7 +4835,9 @@ pub fn spawn_vehicle_with_cockpit_opt(
                         materials,
                         images,
                     )?;
-                    commands.entity(rig).insert(VehicleMortar { slot_index });
+                    commands
+                        .entity(rig)
+                        .insert((MountedWeapon, VehicleMortar { slot_index }));
                     continue;
                 }
                 if let Ok(went) = spawn_sbx_model(
@@ -4764,6 +4853,7 @@ pub fn spawn_vehicle_with_cockpit_opt(
                     materials,
                     images,
                 ) {
+                    commands.entity(went).insert(MountedWeapon);
                     if is_turret {
                         commands.entity(went).insert(VehicleWeaponTurret {
                             slot_index,
@@ -5269,12 +5359,14 @@ pub fn spawn_cut_motorcycle(
             meshes,
             materials,
             images,
-        ) && is_turret
-        {
-            commands.entity(went).insert(VehicleWeaponTurret {
-                slot_index,
-                base_rotation: tf.rotation,
-            });
+        ) {
+            commands.entity(went).insert(MountedWeapon);
+            if is_turret {
+                commands.entity(went).insert(VehicleWeaponTurret {
+                    slot_index,
+                    base_rotation: tf.rotation,
+                });
+            }
         }
     }
 

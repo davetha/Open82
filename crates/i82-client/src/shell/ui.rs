@@ -7923,7 +7923,9 @@ fn render_match_result_screen(
                     ChildOf(card),
                     Node {
                         flex_direction: FlexDirection::Row,
+                        flex_wrap: FlexWrap::Wrap,
                         column_gap: Val::Px(10.0),
+                        row_gap: Val::Px(6.0),
                         margin: UiRect::top(Val::Auto),
                         ..default()
                     },

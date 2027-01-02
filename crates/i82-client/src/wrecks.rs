@@ -3,7 +3,7 @@
 
 use crate::SimVehicleVisual;
 use bevy::prelude::*;
-use i82_render::VehicleWheel;
+use i82_render::{MountedWeapon, VehicleExteriorBody, VehicleWeaponTurret, VehicleWheel};
 
 use crate::{ActiveSim, FlyCamera, FlyingDebris};
 
@@ -58,6 +58,48 @@ pub fn throw_wheel(
             travel_accum: 1.5,
         },
     ));
+}
+
+/// 0x101cc370, 0x101c91a0: every mounted weapon flies off for 10 seconds, without fire.
+/// Has to be called before the old model is despawned.
+pub fn throw_weapons(
+    commands: &mut Commands,
+    model: Entity,
+    arena: Entity,
+    (car, speed, id): (Transform, Vec3, u32),
+    floor_y: f32,
+) {
+    commands.queue(move |world: &mut World| {
+        let parts: Vec<Entity> = (world.get::<Children>(model).into_iter().flatten().copied())
+            .filter(|&part| world.get::<MountedWeapon>(part).is_some())
+            .collect();
+        for (k, part) in parts.into_iter().enumerate() {
+            let seed = id.wrapping_mul(31) ^ (k as u32 + 11).wrapping_mul(7919);
+            let rand = |shift: u32| ((seed.wrapping_mul(1_664_525) >> shift) & 0xff) as f32 / 255.0;
+            let on_car = world.get::<Transform>(part).copied().unwrap_or_default();
+            let at = car * on_car;
+            let out = (at.translation - car.translation).normalize_or(Vec3::Y);
+            let side = car.rotation * Vec3::X * (rand(16) - 0.5) * 10.0;
+            world
+                .entity_mut(part)
+                .remove::<(VehicleWeaponTurret, VehicleExteriorBody)>()
+                .insert((
+                    at,
+                    Visibility::Inherited,
+                    ChildOf(arena),
+                    FlyingDebris {
+                        velocity: speed + out * 5.0 + side + Vec3::Y * (rand(8) * 20.0),
+                        angular_velocity: (Vec3::new(rand(4), rand(12), rand(20)) - 0.5)
+                            * std::f32::consts::TAU,
+                        age: 0.0,
+                        max_age: 10.0,
+                        floor_y,
+                        emit_fire_smoke: false,
+                        travel_accum: 0.0,
+                    },
+                ));
+        }
+    });
 }
 
 /// One burst of fire on a wreck; each flame later makes its own black smoke (`0x10185ea0`).

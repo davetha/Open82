@@ -561,6 +561,7 @@ pub struct ActiveSim {
     pub cinematic_view: u8,
     /// F3 pressed again: from the target back at the own car.
     pub target_view_swapped: bool,
+    pub from_above: f32,
     /// Lost Feature: looking ahead through the binoculars.
     pub binoculars: bool,
     /// Lost Feature: the car the view follows instead of the player's own.
@@ -3616,6 +3617,7 @@ pub fn spawn_playable_arena(
             look_yaw_offset: 0.0,
             cinematic_view: 0,
             target_view_swapped: false,
+            from_above: 0.0,
             binoculars: false,
             watching: None,
             chase_distance: 1.0,
@@ -4057,14 +4059,34 @@ pub fn clamp_camera_against_world(
     }
 }
 
+/// How far outside the car's box the camera is; below zero it is inside.
+fn clear_of_car(
+    spec: &i82_sim::vehicle::VehiclePhysicsSpec,
+    pos: Vec3,
+    rot: Quat,
+    eye: Vec3,
+) -> f32 {
+    let p = rot.inverse() * (eye - pos);
+    (spec.bbox_min - p).max(p - spec.bbox_max).max_element()
+}
+
 fn inside_car(
     spec: &i82_sim::vehicle::VehiclePhysicsSpec,
     pos: Vec3,
     rot: Quat,
     eye: Vec3,
 ) -> bool {
-    let p = rot.inverse() * (eye - pos);
-    p.cmpge(spec.bbox_min - 0.3).all() && p.cmple(spec.bbox_max + 0.3).all()
+    clear_of_car(spec, pos, rot, eye) <= 0.3
+}
+
+/// How much of the view from above is left (0 to 1). It comes at once, stays while the camera
+/// would still be close to the car, and then glides back, so a wall cannot make it flicker.
+fn from_above_left(left: f32, clear: f32, dt: f32) -> f32 {
+    if clear <= 0.3 || (left > 0.0 && clear < 1.5) {
+        1.0 + 0.5 / 0.4
+    } else {
+        (left - dt / 0.4).max(0.0)
+    }
 }
 
 /// A car leaning on a rock has no room behind it for the camera: the steepest arm that is needed
@@ -4210,7 +4232,8 @@ fn seeker_lamp_on(warning: u8, t: f32) -> bool {
     warning >= 2 || ((t / 0.2) as u32).is_multiple_of(2)
 }
 
-pub fn chase_camera_pose_from_sim(sim_res: &ActiveSim) -> (Vec3, Vec3) {
+/// `clear` becomes the room between the car and a camera behind it, see `from_above_left`.
+fn chase_camera_pose_from_sim(sim_res: &ActiveSim, clear: &mut f32) -> (Vec3, Vec3) {
     let sim = &sim_res.session;
     // Away from the car's middle by the player's own factor, but never into a wall.
     let chase = |v: &i82_sim::vehicle::VehicleState, pos: Vec3, rot: Quat| {
@@ -4307,10 +4330,14 @@ pub fn chase_camera_pose_from_sim(sim_res: &ActiveSim) -> (Vec3, Vec3) {
             let pivot = pos + Vec3::Y * (v.spec.half_height * 0.78 + 0.30);
             let eye = clamp_camera_against_world(&sim.world, pivot, raw_pos);
             if matches!(mode, CameraMode::Chase | CameraMode::FreeCam) {
-                if inside_car(&v.spec, pos, rot, eye) {
-                    return view_from_above(&sim.world, &v.spec, pos, rot, raw_pos);
+                *clear = clear_of_car(&v.spec, pos, rot, eye);
+                let look = eye + (target - raw_pos);
+                let share = from_above_left(sim_res.from_above, *clear, 0.0).min(1.0);
+                if share > 0.0 {
+                    let above = view_from_above(&sim.world, &v.spec, pos, rot, raw_pos);
+                    return (eye.lerp(above.0, share), look.lerp(above.1, share));
                 }
-                (eye, eye + (target - raw_pos))
+                (eye, look)
             } else {
                 (eye, target)
             }
@@ -7954,6 +7981,13 @@ pub fn sync_sim_visuals_system(
                             );
                         }
                     }
+                    wrecks::throw_weapons(
+                        &mut commands,
+                        entity,
+                        sim_res.arena_root,
+                        (car, v.velocity, v.id),
+                        floor,
+                    );
                 }
                 commands.entity(entity).despawn();
             }
@@ -9964,6 +9998,16 @@ pub fn sync_bunker_visuals_system(
             } else {
                 ModelLod::Lod1
             };
+            if is_dead {
+                let floor = sim_res.session.world.sample_ground(hulk_tf.translation);
+                wrecks::throw_weapons(
+                    &mut commands,
+                    entity,
+                    sim_res.arena_root,
+                    (hulk_tf, Vec3::ZERO, bv.prop_id),
+                    floor.height,
+                );
+            }
             commands.entity(entity).despawn();
             if let Ok(vdf_bytes) = vfs.provider.read_bytes(&bv.vdf_file)
                 && let Ok(vdf) = parse_vdf(&decode_i82_text(&vdf_bytes))
@@ -10870,7 +10914,7 @@ pub fn sync_lens_flare_overlay_system(
         ),
     >,
     sun_q: Query<(&DirectionalLight, &GlobalTransform)>,
-    traffic_q: Query<(&GlobalTransform, &ViewVisibility), With<TrafficLightLens>>,
+    street_lamps: Query<(&GlobalTransform, &StreetLampGlow, &ViewVisibility)>,
     render_cfg: Res<I82RenderConfig>,
 ) {
     let Some(flare) = flare.as_deref_mut() else {
@@ -10888,19 +10932,11 @@ pub fn sync_lens_flare_overlay_system(
     let cam_pos = cam_gtf.translation();
     let cam_fwd = cam_gtf.forward().as_vec3().normalize_or_zero();
 
-    for (lens, vis) in &traffic_q {
-        if vis.get() {
-            let (pos, facing) = (lens.translation(), lens.back().as_vec3());
-            let straight = facing.dot((cam_pos - pos).normalize_or_zero());
-            add_lamp_flare(
-                flare,
-                &sim_res.session,
-                camera,
-                cam_gtf,
-                pos,
-                straight,
-                None,
-            );
+    // 0x1010c868: street lamps throw them as headlights do, traffic lights do not.
+    for (glow, lamp, vis) in &street_lamps {
+        if lamp.seen && vis.get() {
+            let pos = glow.translation();
+            add_lamp_flare(flare, &sim_res.session, camera, cam_gtf, pos, 1.0, None);
         }
     }
     flare.lamps.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -12084,7 +12120,9 @@ pub fn camera_controller_system(
             return;
         }
 
-        let (desired_pos, look_target) = chase_camera_pose_from_sim(sim_res);
+        let mut clear = f32::INFINITY;
+        let (desired_pos, look_target) = chase_camera_pose_from_sim(sim_res, &mut clear);
+        sim_res.from_above = from_above_left(sim_res.from_above, clear, dt);
         // Lock camera translation directly to the interpolated vehicle pivot (matching retail
         // 0x100c2de6). Exponentially lagging world-space camera translation behind a moving car
         // creates a speed- and dt-dependent rubber-band gap that jerks the vehicle up/down and
@@ -18600,6 +18638,21 @@ mod tests {
         }
         println!("CAMERA {hidden} of {total}");
         assert!(hidden > 0);
+    }
+
+    #[test]
+    fn a_wall_cannot_make_the_view_from_above_flicker() {
+        let mut left = 0.0;
+        left = from_above_left(left, 0.5, 0.01);
+        assert_eq!(left, 0.0, "close is not enough to start it");
+        for clear in [0.2, 0.9, 0.2, 1.4, 5.0, 0.2, 5.0] {
+            left = from_above_left(left, clear, 0.05);
+            assert!(left >= 1.0, "{clear}");
+        }
+        for _ in 0..20 {
+            left = from_above_left(left, 5.0, 0.05);
+        }
+        assert_eq!(left, 0.0);
     }
 
     #[test]
