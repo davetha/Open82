@@ -4277,6 +4277,15 @@ pub fn spawn_stf_object(
 
 fn find_weapon_def(weapon_name: &str, vfs: &dyn VfsProvider) -> Option<WeaponDef> {
     let target = weapon_name.trim();
+    // The cut weapons have no file on the disc. Each borrows the body of its nearest relative.
+    let low = target.to_ascii_lowercase();
+    let relative = [
+        ("turreted_acid", "gflthrot.wdf"),
+        ("acid_thrower", "gflthro.wdf"),
+        ("mine_dropper", "gdmine.wdf"),
+        ("smoke_sprayer", "gdpspray.wdf"),
+        ("bouncing_missile", "grlfirit.wdf"),
+    ];
     for file in vfs.list_by_ext("wdf") {
         if let Ok(bytes) = vfs.read_bytes(&file)
             && let Ok(wdf) = parse_wdf(&decode_i82_text(&bytes))
@@ -4285,7 +4294,33 @@ fn find_weapon_def(weapon_name: &str, vfs: &dyn VfsProvider) -> Option<WeaponDef
             return Some(wdf);
         }
     }
-    None
+    let (_, file) = relative.iter().find(|(name, _)| low.contains(name))?;
+    parse_wdf(&decode_i82_text(&vfs.read_bytes(file).ok()?)).ok()
+}
+
+/// One white beam from the left lamp: 60 m, 25 degrees inner, 37.5 outer (0x10113bba).
+fn spawn_headlight_beam(commands: &mut Commands, car: Entity, lamp: Vec3) {
+    // The robot has its lamps 17 m up. Level, they would light nothing.
+    let aim = if lamp.y > 4. {
+        Vec3::new(0., -lamp.y, 28.)
+    } else {
+        Vec3::Z
+    };
+    commands.spawn((
+        VehicleHeadlightProjector,
+        SpotLight {
+            color: Color::WHITE,
+            intensity: 0.0,
+            range: crate::headlight::BEAM_RANGE,
+            inner_angle: 25.0_f32.to_radians(),
+            outer_angle: 37.5_f32.to_radians(),
+            shadow_maps_enabled: false,
+            ..default()
+        },
+        Visibility::Hidden,
+        Transform::from_translation(lamp).looking_to(aim, Vec3::Y),
+        ChildOf(car),
+    ));
 }
 
 fn hardpoint_prefix(mount: &str) -> &'static str {
@@ -4421,12 +4456,12 @@ pub fn spawn_vehicle_with_cockpit_opt(
     images: &mut Assets<Image>,
 ) -> RenderResult<Entity> {
     let variant_low = vdf.variant_name.to_ascii_lowercase();
-    if lod != ModelLod::Hulk
-        && (variant_low.contains("cut bike") || variant_low.contains("cut motorcycle"))
+    if (variant_low.contains("cut bike") || variant_low.contains("cut motorcycle"))
         && let Ok(bike_ent) = spawn_cut_motorcycle(
             commands,
             parent,
             transform,
+            lod == ModelLod::Hulk,
             active_weapons,
             vfs,
             textures,
@@ -4853,22 +4888,7 @@ pub fn spawn_vehicle_with_cockpit_opt(
             );
         }
         if name == "HLGTL" {
-            // One white beam from the left lamp: 60 m, 25 degrees inner, 37.5 outer (0x10113bba).
-            commands.spawn((
-                VehicleHeadlightProjector,
-                SpotLight {
-                    color: Color::WHITE,
-                    intensity: 0.0,
-                    range: crate::headlight::BEAM_RANGE,
-                    inner_angle: 25.0_f32.to_radians(),
-                    outer_angle: 37.5_f32.to_radians(),
-                    shadow_maps_enabled: false,
-                    ..default()
-                },
-                Visibility::Hidden,
-                Transform::from_translation(pos).looking_to(Vec3::Z, Vec3::Y),
-                ChildOf(car_root),
-            ));
+            spawn_headlight_beam(commands, car_root, pos);
         }
     }
 
@@ -5062,6 +5082,7 @@ pub fn spawn_cut_motorcycle(
     commands: &mut Commands,
     parent: Option<Entity>,
     transform: Transform,
+    burnt: bool,
     active_weapons: &[(String, String)],
     vfs: &dyn VfsProvider,
     textures: &mut TextureCache,
@@ -5092,6 +5113,14 @@ pub fn spawn_cut_motorcycle(
         ))
         .id();
 
+    let bars_group = commands
+        .spawn((
+            Transform::from_scale(Vec3::splat(BIKE_SCALE)),
+            Visibility::default(),
+            ChildOf(bike_root),
+        ))
+        .id();
+
     let mat_handles: Vec<Handle<StandardMaterial>> = model
         .materials
         .iter()
@@ -5102,12 +5131,9 @@ pub fn spawn_cut_motorcycle(
                 .and_then(|n| textures.load(n, TextureRole::Prop, vfs, images));
             let has_alpha = loaded.as_ref().is_some_and(|(_, a)| *a);
             let tex = loaded.map(|(h, _)| h);
+            let tint = |c: f32| if burnt { 0.1 } else { c.max(0.72) };
             let sm = StandardMaterial {
-                base_color: Color::srgb(
-                    m.diffuse[0].max(0.72),
-                    m.diffuse[1].max(0.72),
-                    m.diffuse[2].max(0.72),
-                ),
+                base_color: Color::srgb(tint(m.diffuse[0]), tint(m.diffuse[1]), tint(m.diffuse[2])),
                 base_color_texture: tex,
                 alpha_mode: if has_alpha {
                     AlphaMode::Mask(0.5)
@@ -5198,12 +5224,24 @@ pub fn spawn_cut_motorcycle(
         let local_tf = if low.contains("handlebar") {
             Transform::from_xyz(0.0, 0.24 + 0.7836, 0.6965)
         } else if low.contains("front_fend") {
-            Transform::from_xyz(0.0, 0.24 + 0.42, 0.88)
+            // Modelled turned 73 degrees in the pickup's bed. Its curve fits round the wheel.
+            let turn = Transform::from_rotation(Quat::from_rotation_y(-1.269))
+                .with_translation(Vec3::new(0.0, 0.28, 0.90))
+                .with_scale(Vec3::splat(1.2));
+            // Forward over the top of the wheel, or it would scrape the road.
+            let turn = turn.with_rotation(Quat::from_rotation_x(0.6) * turn.rotation);
+            turn * Transform::from_xyz(-0.197, 0.073, -0.062)
         } else {
             Transform::from_xyz(0.0, 0.24, 0.0)
         };
+        // The rider looks over the handlebars.
+        let group = if low.contains("handlebar") {
+            bars_group
+        } else {
+            body_group
+        };
         let part_ent = commands
-            .spawn((local_tf, Visibility::default(), ChildOf(body_group)))
+            .spawn((local_tf, Visibility::default(), ChildOf(group)))
             .id();
         spawn_part_meshes(commands, meshes, part_ent, node_mesh, &mat_handles);
 
@@ -5242,6 +5280,30 @@ pub fn spawn_cut_motorcycle(
             v[1] -= center.y;
             v[2] -= center.z;
         }
+        // The pickup hides half of the wheel, so its tread has only a front half. Add the other.
+        let side = |f: &SbxFace| {
+            let x = f
+                .vertex_indices
+                .map(|i| centered_tire.vertices[i as usize][0]);
+            (x[0] - x[1]).abs() + (x[1] - x[2]).abs() < 0.01
+        };
+        let tread: Vec<SbxFace> = (centered_tire.faces.iter())
+            .filter(|f| !side(f))
+            .cloned()
+            .collect();
+        for mut face in tread {
+            for k in 0..3 {
+                let [x, y, z] = centered_tire.vertices[face.vertex_indices[k] as usize];
+                face.vertex_indices[k] = centered_tire.vertices.len() as u16;
+                centered_tire.vertices.push([x, -y, -z]);
+                let normal = centered_tire.normals.get(face.normal_indices[k] as usize);
+                if let Some(&[x, y, z]) = normal {
+                    face.normal_indices[k] = centered_tire.normals.len() as u16;
+                    centered_tire.normals.push([x, -y, -z]);
+                }
+            }
+            centered_tire.faces.push(face);
+        }
         let axle_y = 0.28 * BIKE_SCALE;
         for (is_front, wheel_index, z_off) in [(true, 0usize, 0.90_f32), (false, 2usize, -0.44_f32)]
         {
@@ -5263,11 +5325,19 @@ pub fn spawn_cut_motorcycle(
         }
     }
 
+    if burnt {
+        return Ok(bike_root);
+    }
+
     // Mount active weapons onto front (cftbik01) & rear/top (cftbik02) hardpoints
     let hardpoints = [
         ("front", Transform::from_xyz(0.0, 1.05, 1.20)),
         ("top", Transform::from_xyz(0.0, 1.15, -0.35)),
-        ("dropper", Transform::from_xyz(0.0, 0.65, -0.95)),
+        (
+            "dropper",
+            Transform::from_xyz(0.0, 0.65, -0.95)
+                .with_rotation(Quat::from_rotation_y(std::f32::consts::PI)),
+        ),
     ];
     for (slot_index, (mount_name, weapon_name)) in active_weapons.iter().enumerate() {
         let Some(wdf) = find_weapon_def(weapon_name, vfs) else {
@@ -5329,6 +5399,7 @@ pub fn spawn_cut_motorcycle(
             commands, bike_root, kind, pos, facing, vfs, textures, materials, images,
         );
     }
+    spawn_headlight_beam(commands, bike_root, Vec3::new(0.0, 1.22, 1.38));
 
     Ok(bike_root)
 }
@@ -6212,6 +6283,7 @@ mod tests {
                 &mut commands,
                 None,
                 Transform::IDENTITY,
+                false,
                 &[],
                 &vfs,
                 &mut textures,

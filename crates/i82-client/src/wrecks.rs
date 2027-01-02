@@ -1,6 +1,8 @@
 //! What a destroyed car leaves behind. In the original the wreck is an object of its own for
 //! 15 seconds (`0x10068690`), so it still burns there after its driver is back in a new car.
 
+use std::collections::HashMap;
+
 use crate::SimVehicleVisual;
 use bevy::prelude::*;
 use i82_render::{MountedWeapon, VehicleExteriorBody, VehicleWeaponTurret, VehicleWheel};
@@ -12,22 +14,24 @@ const FIRE_EVERY: f32 = 0.3;
 
 #[derive(Component)]
 pub struct LeftWreck {
+    flight: Option<Wreck>,
     age: f32,
     next_fire: f32,
     seed: u32,
 }
 
-/// The burnt body of a car whose driver is still dead. It jumps up, turns a little and comes to
-/// rest with its own zero height on the ground (`0x10068690`, `0x1006cd00`).
+/// The burnt body of a car. From the moment it blows up it goes its own way: it takes the speed
+/// of the car, jumps, turns a little and comes to rest with its own zero height on the ground
+/// (`0x10068690`, `0x1006cd00`).
+#[derive(Clone)]
 pub struct Wreck {
     pub died: f32,
     now: f32,
-    height: f32,
-    climb: f32,
+    at: Vec3,
+    speed: Vec3,
     spin: Vec3,
     turn: Quat,
-    /// The turn of the car itself when it blew up; later pushes still turn the wreck.
-    car_turn: Quat,
+    resting: bool,
 }
 
 impl Wreck {
@@ -38,35 +42,42 @@ impl Wreck {
         Self {
             died,
             now: died,
-            height: v.position.y,
-            climb: v.velocity.y + 5.0,
+            at: v.position,
+            speed: v.velocity + Vec3::Y * 5.0,
             spin: Vec3::new(rand(0), rand(8), rand(16)) * 0.628_319,
             turn: v.rotation,
-            car_turn: v.rotation,
+            resting: false,
         }
     }
 
-    pub fn place(&mut self, now: f32, at: Vec3, car: Quat, floor: f32) -> Transform {
-        let dt = (now - self.now).clamp(0.0, 0.1);
+    pub fn place(&mut self, now: f32, floor: impl Fn(Vec3) -> f32) -> Transform {
+        let mut left = (now - self.now).clamp(0.0, 0.5);
         self.now = now;
-        if self.spin != Vec3::ZERO {
-            self.height += (self.climb - 9.8 * dt) * dt;
-            self.climb -= 19.6 * dt;
+        while left > 0.0 && !self.resting {
+            let dt = left.min(0.02);
+            left -= dt;
             self.turn = (Quat::from_scaled_axis(self.spin * dt) * self.turn).normalize();
-            if self.height <= floor {
-                self.climb *= -0.5;
-                if self.climb < 5.0 {
-                    self.spin = Vec3::ZERO;
-                }
+            self.at += (self.speed - Vec3::Y * 9.8 * dt) * dt;
+            self.speed.y -= 19.6 * dt;
+            let ground = floor(self.at);
+            if self.at.y > ground {
+                continue;
             }
+            if self.speed.y > 0.0 {
+                // 0x1006cf59: a hillside turns it back.
+                (self.speed.x, self.speed.z) = (-self.speed.x, -self.speed.z);
+                continue;
+            }
+            self.at.y = ground;
+            self.speed.y *= -0.5;
+            self.resting = self.speed.y < 5.0;
         }
-        if self.spin == Vec3::ZERO || self.height < floor {
-            self.height = floor;
-        }
-        let yaw = (car * self.car_turn.inverse()).to_euler(EulerRot::YXZ).0;
-        Transform::from_translation(at.with_y(self.height))
-            .with_rotation(Quat::from_rotation_y(yaw) * self.turn)
+        Transform::from_translation(self.at).with_rotation(self.turn)
     }
+}
+
+pub fn floor(sim: &i82_sim::SimSession, at: Vec3) -> f32 {
+    sim.world.sample_ground(at + Vec3::Y).height
 }
 
 /// A wreck nobody saw blow up just lies on the ground.
@@ -75,7 +86,13 @@ pub fn lying(at: Vec3, turn: Quat, floor: f32) -> Transform {
 }
 
 /// Cuts the old model loose from its car, which is alive again somewhere else.
-pub fn leave_wreck(commands: &mut Commands, wreck: Entity, vehicle: u32, dead_for: f32) {
+pub fn leave_wreck(
+    commands: &mut Commands,
+    wreck: Entity,
+    vehicle: u32,
+    flight: Wreck,
+    dead_for: f32,
+) {
     if dead_for >= WRECK_SECONDS {
         commands.entity(wreck).despawn();
         return;
@@ -84,6 +101,7 @@ pub fn leave_wreck(commands: &mut Commands, wreck: Entity, vehicle: u32, dead_fo
         .entity(wreck)
         .remove::<SimVehicleVisual>()
         .insert(LeftWreck {
+            flight: Some(flight),
             age: dead_for,
             next_fire: FIRE_EVERY,
             seed: vehicle.wrapping_mul(7919),
@@ -187,13 +205,18 @@ pub fn left_wrecks_system(
     time: Res<Time>,
     sim: Option<Res<ActiveSim>>,
     cam: Query<&GlobalTransform, With<FlyCamera>>,
-    mut wrecks: Query<(Entity, &Transform, &mut LeftWreck)>,
+    mut wrecks: Query<(Entity, &mut Transform, &mut LeftWreck)>,
+    dead: Query<(&Transform, &SimVehicleVisual), Without<LeftWreck>>,
+    mut burning: Local<HashMap<u32, (f32, f32)>>,
 ) {
     let Some(sim) = sim else {
         return;
     };
     let eye = cam.iter().next().map_or(Vec3::ZERO, |c| c.translation());
-    for (entity, tf, mut wreck) in &mut wrecks {
+    for (entity, mut tf, mut wreck) in &mut wrecks {
+        if let Some(flight) = &mut wreck.flight {
+            *tf = flight.place(sim.session.sim_time, |at| floor(&sim.session, at));
+        }
         wreck.age += time.delta_secs();
         wreck.next_fire -= time.delta_secs();
         if wreck.age >= WRECK_SECONDS {
@@ -204,7 +227,27 @@ pub fn left_wrecks_system(
                 .seed
                 .wrapping_mul(1_664_525)
                 .wrapping_add(1_013_904_223);
-            wreck_fire(&mut commands, &sim.session, tf, eye, wreck.seed);
+            wreck_fire(&mut commands, &sim.session, &tf, eye, wreck.seed);
+        }
+    }
+    // 0x10185ea0: the wreck of somebody who is still dead burns for up to 20 s.
+    for (tf, car) in &dead {
+        let of_car =
+            |v: &&i82_sim::vehicle::VehicleState| v.id == car.vehicle_id && !v.mission_hidden;
+        let Some(v) = sim.session.vehicles.iter().find(of_car) else {
+            continue;
+        };
+        if !v.destroyed {
+            burning.remove(&v.id);
+            continue;
+        }
+        let (age, next) = burning.entry(v.id).or_insert((0.0, FIRE_EVERY));
+        *age += time.delta_secs();
+        *next -= time.delta_secs();
+        if *age <= 20.0 && *next <= 0.0 {
+            *next += FIRE_EVERY;
+            let seed = v.id.wrapping_mul(7919) ^ ((*age * 30.0) as u32).wrapping_mul(131);
+            wreck_fire(&mut commands, &sim.session, tf, eye, seed);
         }
     }
 }
@@ -213,28 +256,43 @@ pub fn left_wrecks_system(
 mod tests {
     use super::*;
 
-    #[test]
-    fn wave333_a_wreck_jumps_and_rests_on_the_ground() {
-        let mut wreck = Wreck {
+    fn wreck(speed: Vec3) -> Wreck {
+        Wreck {
             died: 0.0,
             now: 0.0,
-            height: 3.0,
-            climb: 5.0,
+            at: Vec3::Y * 3.0,
+            speed,
             spin: Vec3::new(0.1, 0.5, -0.2),
             turn: Quat::IDENTITY,
-            car_turn: Quat::IDENTITY,
-        };
+            resting: false,
+        }
+    }
+
+    #[test]
+    fn wave336_a_wreck_flies_on_and_rests_on_the_ground() {
+        let mut wreck = wreck(Vec3::new(0.0, 5.0, 20.0));
         let mut top = 0.0f32;
+        let mut tf = Transform::IDENTITY;
         for i in 1..240 {
-            let sunk = Vec3::new(0.0, 2.3, 0.0);
-            let tf = wreck.place(i as f32 / 60.0, sunk, Quat::IDENTITY, 3.0);
+            tf = wreck.place(i as f32 / 60.0, |_| 3.0);
             assert!(tf.translation.y >= 3.0);
             top = top.max(tf.translation.y);
         }
         assert!((top - 3.64).abs() < 0.05, "{top}");
-        let tf = wreck.place(4.1, Vec3::ZERO, Quat::from_rotation_y(0.7), 3.0);
-        assert_eq!(tf.translation.y, 3.0);
+        // Half a second in the air at 20 m/s, then it stops dead.
+        assert!((tf.translation.z - 10.2).abs() < 0.5, "{tf:?}");
         let lean = (tf.rotation * Vec3::Y).angle_between(Vec3::Y);
         assert!(lean > 0.05 && lean < 0.3, "{lean}");
+        assert_eq!(wreck.place(9.0, |_| 7.0), tf);
+    }
+
+    #[test]
+    fn wave336_a_wreck_turns_back_on_a_hillside() {
+        let mut wreck = wreck(Vec3::new(0.0, 5.0, 20.0));
+        let mut tf = Transform::IDENTITY;
+        for i in 1..240 {
+            tf = wreck.place(i as f32 / 60.0, |at| if at.z > 2.0 { 30.0 } else { 3.0 });
+        }
+        assert!(tf.translation.z < 0.0 && tf.translation.y == 3.0, "{tf:?}");
     }
 }

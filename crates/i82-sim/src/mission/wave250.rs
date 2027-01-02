@@ -626,3 +626,44 @@ fn wave335_bots_find_their_way_over_a_sunken_nav_mesh() {
         assert!(next.with_y(0.).length() > 3., "{next}");
     }
 }
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave336_tunnel_lamp_posts_are_poles() {
+    let sim = crate::tests::load_test_session_mode("t09", GameMode::KillFest, true).unwrap();
+    let world = &sim.world;
+    let posts = (world.breakables.iter()).filter(|b| world.solid_poles.contains(&b.prop_id));
+    assert_eq!(posts.filter(|b| b.max_hp == 15_000.).count(), 4);
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave336_a_crash_sounds_from_where_the_cars_touch() {
+    let mut sim = load(GameMode::KillFest);
+    hide_from(&mut sim, 2);
+    let at = sim.vehicles[0].position + Vec3::Y * 200.;
+    for car in &mut sim.vehicles[..2] {
+        car.rotation = Quat::IDENTITY;
+        car.angular_velocity = Vec3::ZERO;
+        car.velocity = Vec3::ZERO;
+    }
+    // The second car is twice as long, so the middle between the two is inside it.
+    sim.vehicles[1].spec.half_length *= 2.;
+    let front = |v: &crate::VehicleState, s: f32| v.spec.bbox_center.z + s * v.spec.half_length;
+    let gap = front(&sim.vehicles[0], 1.) - front(&sim.vehicles[1], -1.);
+    sim.vehicles[0].position = at;
+    sim.vehicles[1].position = at + Vec3::Z * (gap - 0.3);
+    sim.vehicles[0].velocity = Vec3::Z * 20.;
+    let heard = (0..40).find_map(|_| {
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        (sim.events.iter()).find_map(|e| match e {
+            SimEvent::VehicleCollision { position, .. } => Some(position.z),
+            _ => None,
+        })
+    });
+    let heard = heard.expect("a crash");
+    let [a, b] = [0, 1].map(|i| sim.vehicles[i].position.z);
+    let touch = a + front(&sim.vehicles[0], 1.);
+    assert!((heard - touch).abs() < 0.4, "{heard} against {touch}");
+    assert!(((a + b) * 0.5 - touch).abs() > 0.5);
+}

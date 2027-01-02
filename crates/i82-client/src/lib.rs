@@ -603,6 +603,8 @@ pub struct ActiveSim {
     pub chase_distance: f32,
     /// Lost Feature: the view nobody could switch on.
     pub free_eye: Option<free_eye::FreeEye>,
+    /// Where the burnt body of the player's own car is, as long as the player is dead.
+    own_wreck: Option<Vec3>,
     eye_keys: free_eye::EyeKeys,
     /// The player has just let go of a distance key.
     pub chase_distance_chosen: bool,
@@ -3753,6 +3755,7 @@ pub fn spawn_playable_arena(
             watching: None,
             chase_distance: 1.0,
             free_eye: None,
+            own_wreck: None,
             eye_keys: default(),
             chase_distance_chosen: false,
             on_roof_for: 0.0,
@@ -4441,6 +4444,8 @@ fn chase_camera_pose_from_sim(sim_res: &ActiveSim, clear: &mut f32) -> (Vec3, Ve
     if let Some(pidx) = sim.player_vehicle_index() {
         let v = &sim.vehicles[pidx];
         let (pos, rot) = sim_res.interpolated_vehicle_pose(v.id, v.position, v.rotation);
+        // The dead watch their wreck.
+        let pos = sim_res.own_wreck.filter(|_| v.destroyed).unwrap_or(pos);
         let fwd = (rot * Vec3::Z).normalize_or(Vec3::Z);
         if match_end_view_active(sim) && mode != CameraMode::FreeCam {
             let pivot = pos + rot * v.spec.bbox_center;
@@ -4470,7 +4475,7 @@ fn chase_camera_pose_from_sim(sim_res: &ActiveSim, clear: &mut f32) -> (Vec3, Ve
         }
         let (raw_pos, target) = match mode {
             CameraMode::Hood => (
-                pos + rot * Vec3::new(0.0, v.spec.pov_local.y + 0.28, v.spec.half_length * 0.28),
+                pos + rot * hood_mount(&v.spec),
                 pos + fwd * 30.0 + Vec3::Y * 1.25,
             ),
             CameraMode::Interior => {
@@ -4547,15 +4552,20 @@ fn chase_camera_pose_from_sim(sim_res: &ActiveSim, clear: &mut f32) -> (Vec3, Ve
     }
 }
 
+fn hood_mount(spec: &i82_sim::vehicle::VehiclePhysicsSpec) -> Vec3 {
+    // The mast of the helicopter stands in the usual place.
+    let flies = spec.locomotion == i82_sim::vehicle::ChassisLocomotion::HoverAircraft;
+    let ahead = spec.half_length * if flies { 0.65 } else { 0.28 };
+    Vec3::new(0.0, spec.pov_local.y + 0.28, ahead)
+}
+
 pub fn chase_camera_pose(sim: &SimSession, mode: CameraMode) -> (Vec3, Vec3) {
     if let Some(pidx) = sim.player_vehicle_index() {
         let v = &sim.vehicles[pidx];
         let fwd = v.forward();
         let (raw_pos, target) = match mode {
             CameraMode::Hood => (
-                v.position
-                    + v.rotation
-                        * Vec3::new(0.0, v.spec.pov_local.y + 0.28, v.spec.half_length * 0.28),
+                v.position + v.rotation * hood_mount(&v.spec),
                 v.position + fwd * 30.0 + Vec3::Y * 1.25,
             ),
             CameraMode::Interior => (
@@ -6345,17 +6355,15 @@ pub fn step_simulation_system(
                         }
                         WeaponClass::AcidThrower => {
                             // Lost Features cut gacthro.rim Acid Thrower: emit original pfx_acid.tga stream
-                            let fwd = shooter_rot * Vec3::Z;
+                            let fwd = shot.unwrap_or(shooter_rot * Vec3::Z);
+                            let side = fwd.cross(Vec3::Y).normalize_or_zero();
                             for k in 0..6 {
                                 let spread = (k as f32 - 2.5) * 0.45;
                                 commands.spawn((
                                     ParticleVfx {
                                         velocity: fwd * (14.0 + k as f32 * 2.2)
-                                            + Vec3::new(
-                                                spread,
-                                                1.2 + (k % 2) as f32 * 0.6,
-                                                spread * 0.5,
-                                            ),
+                                            + side * spread
+                                            + Vec3::Y * (1.2 + (k % 2) as f32 * 0.6),
                                         age: 0.0,
                                         max_age: 0.75,
                                         start_scale: 0.75,
@@ -6372,21 +6380,21 @@ pub fn step_simulation_system(
                         WeaponClass::DropperSmoke => {
                             // Cut Smoke_Sprayer (gdsmoke.rim / DLL 0x101c1dc8): billowing pfx_smk2.tga smokescreen
                             let back = -(shooter_rot * Vec3::Z);
-                            for k in 0..8 {
-                                let a = (k as f32) * std::f32::consts::TAU / 8.0;
+                            for k in 0..14 {
+                                let a = (k as f32) * std::f32::consts::TAU / 14.0;
                                 commands.spawn((
                                     ParticleVfx {
-                                        velocity: back * 2.5
+                                        velocity: back * 0.8
                                             + Vec3::new(
-                                                a.cos() * 2.2,
-                                                1.4 + (k % 3) as f32 * 0.4,
-                                                a.sin() * 2.2,
+                                                a.cos() * 1.1,
+                                                0.3 + (k % 3) as f32 * 0.15,
+                                                a.sin() * 1.1,
                                             ),
                                         age: 0.0,
                                         max_age: 3.4,
-                                        start_scale: 1.6,
-                                        end_scale: 5.2,
-                                        gravity: -0.25,
+                                        start_scale: 3.0,
+                                        end_scale: 6.5,
+                                        gravity: 0.0,
                                     },
                                     Mesh3d(vfx_assets.billboard_mesh.clone()),
                                     MeshMaterial3d(vfx_assets.smoke_mat.clone()),
@@ -6742,6 +6750,11 @@ pub fn step_simulation_system(
     let listener_pos = sim_res
         .scene
         .camera(1.)
+        // The free eye hears what is around it, not around the car.
+        .or_else(|| {
+            let eye = camera.single().ok()?.compute_transform();
+            sim_res.free_eye.is_some().then_some(eye)
+        })
         .map_or_else(|| sim_res.session.player_position(), |c| c.translation);
     let sticky_muted = audio_bank.as_deref().is_some_and(|b| b.muted);
     #[cfg(target_arch = "wasm32")]
@@ -8189,6 +8202,8 @@ pub fn sync_sim_visuals_system(
     };
     let sim = &sim_res.session;
 
+    let mut own_wreck = None;
+    let own_car = sim.player_vehicle_index().map(|i| sim.vehicles[i].id);
     let mut respawn_mesh: Vec<(Entity, usize, bool)> = Vec::new();
     let mut veh_entity_map: HashMap<Entity, (f32, f32, [f32; 4], [bool; 4])> = HashMap::new();
     let mut seen_vids: HashMap<u32, Entity> = HashMap::new();
@@ -8212,15 +8227,18 @@ pub fn sync_sim_visuals_system(
             });
             let (interp_pos, interp_rot) =
                 sim_res.interpolated_vehicle_pose(v.id, v.position, v.rotation);
-            *tf = if v.destroyed && (interp_rot * Vec3::Y).y > 0.3 {
-                let floor = sim.world.sample_ground(interp_pos + Vec3::Y).height;
+            *tf = if v.destroyed {
+                let floor = |at| wrecks::floor(sim, at);
                 match died_at.get_mut(&v.id) {
-                    Some(wreck) => wreck.place(sim.sim_time, interp_pos, interp_rot, floor),
-                    None => wrecks::lying(interp_pos, interp_rot, floor),
+                    Some(wreck) => wreck.place(sim.sim_time, floor),
+                    None => wrecks::lying(interp_pos, interp_rot, floor(interp_pos)),
                 }
             } else {
                 Transform::from_translation(interp_pos).with_rotation(interp_rot)
             };
+            if v.destroyed && Some(v.id) == own_car {
+                own_wreck = Some(tf.translation);
+            }
             veh_entity_map.insert(
                 entity,
                 (v.wheel_spin, v.steer_angle, v.wheel_travel, v.wheel_blown),
@@ -8271,7 +8289,8 @@ pub fn sync_sim_visuals_system(
             if !v.destroyed
                 && let Some(died) = died_at.remove(&v.id)
             {
-                wrecks::leave_wreck(&mut commands, entity, v.id, sim.sim_time - died.died);
+                let dead_for = sim.sim_time - died.died;
+                wrecks::leave_wreck(&mut commands, entity, v.id, died, dead_for);
             } else {
                 if just_exploded {
                     died_at.insert(v.id, wrecks::Wreck::new(sim.sim_time, v));
@@ -8487,6 +8506,11 @@ pub fn sync_sim_visuals_system(
                 _ => 0.,
             };
             ptf.rotation = Quat::from_rotation_y(pyaw + turn);
+            if collapsing {
+                // A body on a hillside lies along the slope, not inside it.
+                let up = sim.world.sample_ground(ppos).normal;
+                ptf.rotation = Quat::from_rotation_arc(Vec3::Y, up) * ptf.rotation;
+            }
         } else {
             pvis.set_if_neq(Visibility::Hidden);
         }
@@ -8658,6 +8682,7 @@ pub fn sync_sim_visuals_system(
             tf.scale = Vec3::splat(s);
         }
     }
+    sim_res.own_wreck = own_wreck;
     for line in complaints {
         sim_res.session.push_alert_feed(line);
     }
@@ -11664,21 +11689,12 @@ pub fn sync_vehicle_paint_damage_system(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn step_vfx_and_extras_system(
     mut commands: Commands,
-    (
-        time,
-        active_sim,
-        vfx,
-        mut hud_state,
-        mut target_overlay,
-        mut hulk_burn_state,
-        mut bursts_done,
-    ): (
+    (time, active_sim, vfx, mut hud_state, mut target_overlay, mut bursts_done): (
         Res<Time>,
         Option<ResMut<ActiveSim>>,
         Option<Res<VfxAssets>>,
         Option<ResMut<HudState>>,
         Option<ResMut<i82_ui::RetailTargetOverlay>>,
-        Local<std::collections::HashMap<u32, (f32, f32)>>,
         Local<u64>,
     ),
     cam_q: Query<
@@ -11933,8 +11949,9 @@ pub fn step_vfx_and_extras_system(
     }
 
     if let (Some(hud), Ok((camera, cam_gtf))) = (hud_state.as_deref_mut(), cam_q.single()) {
-        // Neither a scripted scene nor the free eye shows a target.
+        // Neither a scripted scene nor the free eye shows a target, nor do the dead have one.
         let watched = sim_res.scene.playing()
+            || sim.awaiting_respawn()
             || sim_res.free_eye.is_some()
             || hud.show_scoreboard
             || hud.show_wireframe_map;
@@ -12002,7 +12019,6 @@ pub fn step_vfx_and_extras_system(
         && !bursts.is_empty()
     {
         let burst = bursts.start as u32;
-        let since = bursts.clone().count() as f32 / VFX_BURSTS as f32;
         // Missile, mortar, rocket and karpoon trails are in `puffs`.
         for p in &sim.projectiles {
             if p.class == WeaponClass::AcidThrower {
@@ -12117,31 +12133,6 @@ pub fn step_vfx_and_extras_system(
                 Transform::from_translation(wake_pos + Vec3::Y * 0.15).with_rotation(cam_rot),
                 ChildOf(sim_res.arena_root),
             ));
-        }
-
-        for v in &sim.vehicles {
-            if v.mission_hidden {
-                continue;
-            }
-            // NO2 twin-tailpipe animated 16-frame GrdFir01..16.bmp flame ribbons are driven
-            // directly by `sync_no2_flames_system` (DLL 0x10184290 / 0x10059aa0).
-            if v.destroyed {
-                // Retail DLL 0x10185ea0 (R8): wrecked hulk emits pfx_oilfire.tga fire bursts
-                // every 0.3 s for up to 20 s (1..4 puffs per burst depending on detail), each
-                // spawning its own rising black pfx_smk2.tga smoke column at half-life.
-                let entry = hulk_burn_state.entry(v.id).or_insert((0.0, 0.3));
-                entry.0 += since;
-                entry.1 += since;
-                if entry.0 <= 20.0 && entry.1 >= 0.3 {
-                    entry.1 -= 0.3;
-                    let floor = sim.world.sample_ground(v.position + Vec3::Y).height;
-                    let at = wrecks::lying(v.position, v.rotation, floor);
-                    let seed = v.id.wrapping_mul(7919) ^ burst.wrapping_mul(131);
-                    wrecks::wreck_fire(&mut commands, sim, &at, cam_pos, seed);
-                }
-            } else {
-                hulk_burn_state.remove(&v.id);
-            }
         }
     }
 }

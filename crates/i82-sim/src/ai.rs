@@ -2072,15 +2072,17 @@ impl AttackTactic {
                     && bot.bot_path.last().is_some_and(|end| {
                         (*end - bot.position).with_y(0.).length_squared() < 900.
                     });
-                // Attack tests termFllw (+0x98) before range. Evade
-                // consumes +0x9a before range (0x1001d55a). Preserve
+                // Attack tests termFllw (+0x98) before range. Preserve
                 // the current child selection on either exit.
-                if wrapped {
+                // Evade tests +0x9a first too (0x1001d55a), and far out every way counts as
+                // finished. There the original's script gives a new order; here 70 m does it.
+                let away = self.escape_from.is_some() && offset.length_squared() > 4900.;
+                if wrapped && !away {
                     self.mesh_drive = MeshDrive::Reenter;
                 } else if self.escape_from.is_none() && offset.length_squared() < 324. {
                     self.escape_from = Some(bot.position);
                     self.mesh_drive = MeshDrive::Reenter;
-                } else if self.escape_from.is_some() && offset.length_squared() > 4900. {
+                } else if away {
                     self.escape_from = None;
                     self.mesh_drive = MeshDrive::Reenter;
                 }

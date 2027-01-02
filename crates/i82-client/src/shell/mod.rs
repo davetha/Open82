@@ -4081,6 +4081,7 @@ fn shell_net_and_art_poll_system(
                 "max_armor": player.spec.max_armor,
                 "max_internal": player.spec.max_internal,
                 "engine_running": player.engine_running,
+                "rpm": player.rpm.round(),
                 "turret_yaw": turret_yaw,
                 "ang_vel": [player.angular_velocity.x, player.angular_velocity.y, player.angular_velocity.z],
                 "selected_weapon": sim.session.selected_weapon.min(255) as u8,
@@ -4580,6 +4581,7 @@ fn handle_ws_packet(
                     let panim = p.get("ped_anim").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
                     sim.session
                         .set_remote_vehicle_visuals(pid, steer, flags, wb, panim);
+                    sim.session.set_remote_rpm(pid, json_f32(p, "rpm"));
                     sim.session.apply_remote_peer_extended_state(
                         pid,
                         p.get("health").and_then(|x| x.as_f64()).map(|x| x as f32),
@@ -4857,6 +4859,7 @@ fn apply_host_bots(
         session.set_remote_seeking(bid, json_seeking(b));
         session.set_remote_magnet(bid, json_f32(b, "magnet"));
         session.set_remote_wheels(bid, json_wheels(b));
+        session.set_remote_rpm(bid, json_f32(b, "rpm"));
     }
 }
 

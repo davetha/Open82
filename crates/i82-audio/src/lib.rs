@@ -1733,7 +1733,11 @@ impl SampleDistances {
 /// Retail DLL `0x101ef436..0x101ef4bf` (NA3): engine playback speed ratio from RPM.
 /// `Pitch % = clamp(45 + (rpm - 1050) * 0.0211009, 45, 160)`.
 pub fn retail_engine_pitch(rpm: f32) -> f32 {
-    (0.45 + (rpm - 1050.0) * 0.000211009).clamp(0.45, 1.60)
+    // 0x101ef4a1: in whole percents.
+    (45.0 + (rpm - 1050.0) * 0.0211009)
+        .clamp(45.0, 160.0)
+        .round()
+        / 100.0
 }
 
 /// Retail DLL `0x101ef4bf` constant base engine volume (55 / 127).

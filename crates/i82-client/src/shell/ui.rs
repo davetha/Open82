@@ -1290,7 +1290,7 @@ pub fn rebuild_shell_ui_system(
             };
 
             render_header(&mut commands, upper_bay, shell);
-            let upper_bay = spawn_scrolling_body(&mut commands, upper_bay);
+            let upper_bay = spawn_scrolling_body(&mut commands, upper_bay, 7.0);
 
             match shell.screen {
                 ShellScreen::Trip => render_trip_screen(&mut commands, upper_bay, shell, &chrome),
@@ -1842,7 +1842,7 @@ fn render_pause_strip(
 }
 
 /// The place below the title bar. A page that is too long for it scrolls, with a bar at its side.
-fn spawn_scrolling_body(commands: &mut Commands, parent: Entity) -> Entity {
+fn spawn_scrolling_body(commands: &mut Commands, parent: Entity, bar: f32) -> Entity {
     let fill = Node {
         width: Val::Percent(100.0),
         flex_grow: 1.0,
@@ -1857,10 +1857,10 @@ fn spawn_scrolling_body(commands: &mut Commands, parent: Entity) -> Entity {
         ShellScrollTrack,
         Node {
             position_type: PositionType::Absolute,
-            right: Val::Px(-11.0),
+            right: Val::Px(-bar * 1.5),
             top: Val::Px(0.0),
             bottom: Val::Px(0.0),
-            width: Val::Px(7.0),
+            width: Val::Px(bar),
             ..default()
         },
         children![(
@@ -6589,23 +6589,7 @@ fn render_mobile_shell(
         spawn_mobile_chip_btn(commands, hdr, "EXIT", ShellAction::QuitApp, C_RED, chrome);
     }
 
-    let body = commands
-        .spawn((
-            ChildOf(wrap),
-            ShellScrollBody,
-            ScrollPosition::default(),
-            Node {
-                width: Val::Percent(100.0),
-                flex_grow: 1.0,
-                flex_basis: Val::Px(0.0),
-                min_height: Val::Px(0.0),
-                flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(8.0),
-                overflow: Overflow::scroll_y(),
-                ..default()
-            },
-        ))
-        .id();
+    let body = spawn_scrolling_body(commands, wrap, 5.0);
 
     match shell.screen {
         ShellScreen::Main => {
@@ -8026,8 +8010,9 @@ fn render_match_result_screen(
                 .spawn((
                     ChildOf(card),
                     Node {
-                        flex_direction: FlexDirection::Row,
-                        flex_wrap: FlexWrap::Wrap,
+                        width: Val::Percent(100.0),
+                        display: Display::Grid,
+                        grid_template_columns: RepeatedGridTrack::flex(columns, 1.0),
                         column_gap: Val::Px(10.0),
                         row_gap: Val::Px(6.0),
                         margin: UiRect::top(Val::Auto),

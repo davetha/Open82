@@ -4596,6 +4596,8 @@ fn project_supported(pos: Vec3, n: Vec3, depth: f32, row: Option<Vec3>) -> Vec3 
 #[derive(Default)]
 pub(crate) struct VehicleContact {
     pub impact: f32,
+    /// Where they touch. The crash sounds from here (0x101d07d3).
+    pub point: Vec3,
     /// The cars closed in on each other, however gently.
     pub rammed: bool,
     pub audible: bool,
@@ -4847,7 +4849,10 @@ pub(crate) fn resolve_vehicle_contact(
         -0.3
     };
 
-    let mut contact = VehicleContact::default();
+    let mut contact = VehicleContact {
+        point: p_contact,
+        ..VehicleContact::default()
+    };
 
     {
         let dw_a = angular_response(a, r_vec_a, n);

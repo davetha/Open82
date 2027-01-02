@@ -493,6 +493,7 @@ pub struct MpBotPose<'a> {
     /// See `VehicleState::wire_wheels`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wheels: Option<u8>,
+    pub rpm: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub walker: Option<BotWalker>,
 }
@@ -972,7 +973,7 @@ impl SimSession {
                             a_id: a.id,
                             b_id: b.id,
                             impact_speed: contact.impact,
-                            position: (a.position + b.position) * 0.5,
+                            position: contact.point,
                             structo_bumper: contact.structo_bumper,
                             damage: contact.damage,
                             carbide_cutters: strikes.contains(&(i, j)) || strikes.contains(&(j, i)),
@@ -2281,6 +2282,7 @@ impl SimSession {
             seeking: seeking(v.bot_lock_target, v.bot_seeker, v.bot_lock_progress),
             magnet: Some(v.threats.magma_beacon_timer).filter(|t| *t > 0.),
             wheels: v.wire_wheels(),
+            rpm: v.rpm.round().clamp(0., 9999.),
             walker: self
                 .bots_on_foot
                 .iter()
@@ -3055,6 +3057,14 @@ impl SimSession {
         } else {
             self.remote_pedestrians.retain(|p| p.peer_id != vehicle_id);
             self.remote_ped_targets.remove(&vehicle_id);
+        }
+    }
+
+    /// What another player's engine sounds like. An older client does not say.
+    pub fn set_remote_rpm(&mut self, id: u32, rpm: Option<f32>) {
+        let rpm = rpm.filter(|r| (0. ..=9999.).contains(r));
+        if let (Some(rpm), Some(v)) = (rpm, self.vehicles.iter_mut().find(|v| v.id == id)) {
+            v.rpm = rpm;
         }
     }
 
@@ -6401,7 +6411,8 @@ impl SimSession {
             let car = &self.vehicles[pidx];
             if car.is_active() {
                 let running = cur_eng && car.ignition_delay() == 0.;
-                if self.damage_lamps.step(&car.internal_damage, running, dt) {
+                // 0x101419d9: the lamps go on blinking during a film, only without the beep.
+                if self.damage_lamps.step(&car.internal_damage, running, dt) && !scene {
                     self.events.push(SimEvent::DamageAlarm);
                 }
             } else {
@@ -16497,9 +16508,11 @@ Springs = 0
             Some(Vec3::new(0.0, 1.2, 0.0)),
             Some(0),
         );
+        sim.set_remote_rpm(55, Some(4000.0));
+        sim.set_remote_rpm(55, Some(f32::NAN));
         let v = sim.vehicles.iter().find(|v| v.id == 55).unwrap();
         assert!((v.armor - 45.0).abs() < 0.01);
-        assert!(!v.engine_running);
+        assert!(!v.engine_running && v.rpm == 4000.0);
         let snap = sim.hud_snapshot();
         assert!(
             !snap.radar_blips.iter().any(|b| b.vehicle_id == 55),

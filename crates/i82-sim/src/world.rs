@@ -1573,14 +1573,15 @@ impl SimWorld {
                 || file_low.contains("ramp")
                 || file_low.contains("brdg")
                 || file_low.contains("ctfba");
+            let pole = model.nodes.iter().any(|n| n.name.starts_with("H_POL"));
             let use_mesh_collision = is_support
                 || stf_def.bsp_collision
                 || is_gate
                 || file_low.contains("hngr")
-                || file_low.contains("tnl");
+                // Not the tunnel lamp posts, whose arm is above any car.
+                || file_low.contains("tnl") && !pole;
             // Poles have a handler of their own.
             if !use_mesh_collision {
-                let pole = model.nodes.iter().any(|n| n.name.starts_with("H_POL"));
                 if pole {
                     solid_poles.insert(placement_idx as u32);
                 } else {
