@@ -4822,6 +4822,10 @@ pub fn spawn_vehicle_with_cockpit_opt(
             light_nodes.extend(body_model.children(grp));
         }
     }
+    // The MoleMaster keeps its lamps one group further down.
+    for i in 0..light_nodes.len() {
+        light_nodes.extend(body_model.children(light_nodes[i]));
+    }
     let lamps = LampArt::new(meshes);
     for (name, kinds) in [
         ("HLGTL", &[LampKind::Headlight][..]),

@@ -1246,6 +1246,9 @@ pub struct VehicleState {
     /// Above zero: time left to reach a repair pad. Below: time to fight before trying again.
     #[serde(skip)]
     pub(crate) bot_repair: f32,
+    /// The pad picked when it was first hurt, kept through the fights between (mbrawl.slc PC 3509).
+    #[serde(skip)]
+    pub(crate) bot_pad: Option<Vec3>,
     #[serde(skip)]
     pub(crate) bot_dead_drive: f32,
     #[serde(skip)]
@@ -1763,6 +1766,7 @@ impl VehicleState {
             bot_foe: None,
             bot_foe_hold: 0.,
             bot_repair: 0.,
+            bot_pad: None,
             bot_dead_drive: 0.,
             bot_hang: Default::default(),
             bot_aggression: None,
@@ -1905,8 +1909,10 @@ impl VehicleState {
         if self.is_player {
             // 0x1018cbff: one more splash somewhere on the glass. What had faded stays faded.
             let faded = self.paint_faded();
-            if self.threats.paint_blind_timer <= 0. || self.paint_marks.len() >= 64 {
+            if self.threats.paint_blind_timer <= 0. {
                 self.paint_marks.clear();
+            } else if self.paint_marks.len() >= 64 {
+                self.paint_marks.remove(0);
             }
             for mark in &mut self.paint_marks {
                 mark[2] = mark[2].saturating_add(faded);
@@ -4141,7 +4147,22 @@ fn integrate_vehicle(
     } else {
         0.965
     };
-    if wheels_on_ground >= 3
+    // 0x10062150 puts a living car to rest on any slope once it has all but stopped and no
+    // pedal is pressed. Our brake pedal also reverses, so it wakes the car as well.
+    let rests = wheels_on_ground > 0
+        && was_grounded
+        && !v.destroyed
+        && input.throttle < 0.2
+        && (input.handbrake || input.brake <= 0.0)
+        && v.no2_timer <= 0.0
+        && v0.length_squared() < 0.2 * 0.2
+        && v.velocity.length_squared() < 0.2 * 0.2
+        && w0.length_squared() < 0.1;
+    if rests {
+        v.velocity.x = 0.0;
+        v.velocity.z = 0.0;
+        v.angular_velocity.y = 0.0;
+    } else if wheels_on_ground >= 3
         && was_grounded
         && !v.destroyed
         && input.throttle <= 0.0

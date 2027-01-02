@@ -4335,6 +4335,15 @@ fn target_view(near: Vec3, far: Vec3, radius: f32) -> (Vec3, Vec3) {
     (near - look * 2.5 * d + Vec3::Y * 0.8 * d, look)
 }
 
+/// 0x100c3a60: nobody is looked at from behind the other car at more than 150 m.
+fn swapped_view_in_reach(sim: &SimSession) -> bool {
+    let middle = |v: &VehicleState| v.position + v.rotation * v.spec.bbox_center;
+    let other = (sim.target_lock.targeted_vehicle_id).and_then(|id| sim.target_body(id));
+    (sim.player_vehicle_index().map(|i| &sim.vehicles[i]))
+        .zip(other)
+        .is_some_and(|(own, other)| middle(own).distance_squared(middle(other)) <= 150. * 150.)
+}
+
 /// Match over, results not yet open: `0x100d87f3` circles the car.
 fn match_end_view_active(sim: &SimSession) -> bool {
     let mr = &sim.mode_runtime;
@@ -4957,6 +4966,7 @@ pub fn step_simulation_system(
     } else if keys.just_pressed(KeyCode::F7) {
         sim_res.cam_mode = CameraMode::Hood;
     }
+    sim_res.target_view_swapped &= swapped_view_in_reach(&sim_res.session);
     let lost = audio_bank.as_deref().is_some_and(|b| b.lost_features_audio);
     if keys.just_pressed(kb.binoculars) && lost {
         sim_res.binoculars = !sim_res.binoculars;
@@ -11917,7 +11927,10 @@ pub fn step_vfx_and_extras_system(
 
     if let (Some(hud), Ok((camera, cam_gtf))) = (hud_state.as_deref_mut(), cam_q.single()) {
         // Neither a scripted scene nor the free eye shows a target.
-        let watched = sim_res.scene.playing() || sim_res.free_eye.is_some();
+        let watched = sim_res.scene.playing()
+            || sim_res.free_eye.is_some()
+            || hud.show_scoreboard
+            || hud.show_wireframe_map;
         if let Some(tid) = sim.target_lock.targeted_vehicle_id
             && let Some(tgt) = sim.target_body(tid).filter(|v| !v.destroyed && !watched)
         {

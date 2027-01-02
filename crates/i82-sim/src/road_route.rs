@@ -20,6 +20,20 @@ fn search(world: &SimWorld, from: Vec3, goal: Vec3) -> Vec<(i32, i32)> {
     let snap = |v: f32| (v / CELL).round() as i32;
     let start = (snap(from.x), snap(from.z));
     let key = |f: f32| f.max(0.).to_bits();
+    // Nobody gets through to a goal among steep squares, and looking for one took 30 ms. The
+    // nearest level square will do, the goal itself ends the route anyway.
+    let (gx, gz) = (snap(goal.x), snap(goal.z));
+    let reach = (1..=4)
+        .find(|&r| {
+            (-r..=r)
+                .flat_map(|x| (-r..=r).map(move |z| (gx + x, gz + z)))
+                .any(|c| {
+                    point(c).distance(goal.xz()) < CELL * r as f32
+                        && (world.road_cells.contains(&c) || !world.steep_square(c))
+                })
+        })
+        .unwrap_or(1) as f32
+        * CELL;
     let mut best = HashMap::from([(start, (0., start))]);
     let mut open = BinaryHeap::from([Reverse((key(estimate(start)), start, key(0.)))]);
     let mut expanded = 0;
@@ -29,7 +43,7 @@ fn search(world: &SimWorld, from: Vec3, goal: Vec3) -> Vec<(i32, i32)> {
             continue;
         }
         // 0x10003290 accepts a cell less than one step from the goal.
-        if point(cell).distance_squared(goal.xz()) < CELL * CELL {
+        if point(cell).distance_squared(goal.xz()) < reach * reach {
             let mut cells = vec![cell];
             while let Some(&(_, previous)) = best.get(cells.last().unwrap())
                 && previous != *cells.last().unwrap()
@@ -176,4 +190,32 @@ pub(super) fn lanes(world: &SimWorld, from: Vec3, goal: Vec3) -> Vec<Vec3> {
         i += 2;
     }
     on_ground(world, route.into_iter(), from.y, goal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modes::GameMode;
+    use crate::tests::load_test_session_mode;
+
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn wave334_a_goal_on_a_steep_square_is_still_reached() {
+        let Some(sim) = load_test_session_mode("m10", GameMode::KillFest, false) else {
+            return;
+        };
+        let world = &sim.world;
+        let from = sim.vehicles[0].position;
+        let cell = |v: f32| (v / CELL).round() as i32;
+        // The steep squares that have only steep ones round them.
+        let (x0, z0) = (cell(from.x), cell(from.z));
+        let steep = |c| world.steep_square(c) && !world.road_cells.contains(&c);
+        let goal = (-60..=60)
+            .flat_map(|x| (-60..=60).map(move |z| (x0 + x, z0 + z)))
+            .find(|&(x, z)| (-1..=1).all(|a| (-1..=1).all(|b| steep((x + a, z + b)))))
+            .expect("m10 has hills");
+        let goal = Vec3::new(goal.0 as f32, 0., goal.1 as f32) * CELL;
+        let route = find(world, from, goal);
+        assert_eq!(route.last(), Some(&goal));
+    }
 }

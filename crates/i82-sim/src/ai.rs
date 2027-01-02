@@ -100,6 +100,9 @@ pub(super) struct RegenApproach {
     marker: Vec3,
     entry: Vec3,
     forward: Vec3,
+    /// Point zero of the tube's path (0x10007d51); the script measures to it.
+    start: Vec3,
+    usable: bool,
 }
 
 impl RegenApproach {
@@ -118,13 +121,34 @@ impl RegenApproach {
                     .position;
                 let forward = rotation * Vec3::Z;
                 let entry = base - forward * 21.0;
+                let usable = world.nav_mesh.is_none()
+                    || (0..5).all(|i| {
+                        let point = base + forward * (12. * i as f32 - 38.);
+                        nav_triangle(world, point, None).is_some()
+                    });
                 Some(Self {
+                    start: base - forward * 38.0,
+                    usable,
                     marker,
                     entry: entry.with_y(world.sample_ground(entry).height),
                     forward,
                 })
             })
             .collect()
+    }
+
+    /// 0x100095c0: the tube whose path starts nearest, not the nearest pad.
+    pub(super) fn nearest(tubes: &[Self], from: Vec3) -> Option<Vec3> {
+        tubes
+            .iter()
+            .take(8)
+            .filter(|t| t.usable)
+            .min_by(|a, b| {
+                a.start
+                    .distance_squared(from)
+                    .total_cmp(&b.start.distance_squared(from))
+            })
+            .map(|t| t.marker)
     }
 
     pub(super) fn waypoint(&self, from: Vec3, goal: Vec3) -> Option<Vec3> {

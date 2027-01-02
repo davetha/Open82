@@ -420,3 +420,177 @@ fn wave330_a_manned_gun_is_targeted_and_followed_by_a_missile() {
     });
     assert!(miss < 5., "missed by {miss} m");
 }
+
+/// 0x100b709d: a gun that was looked at stays "recent", so the key goes on to the next one.
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave334_the_target_key_reaches_every_gun() {
+    let mut sim = crate::tests::load_test_session_mode("t23", GameMode::KillFest, true).unwrap();
+    let rt = sim.mission_runtime.as_ref().unwrap();
+    let guns: Vec<_> = rt.targetable_bunkers().map(|g| g.position).collect();
+    let near = |sim: &SimSession| {
+        let rt = sim.mission_runtime.as_ref().unwrap();
+        (rt.targetable_bunkers()
+            .filter(|g| sim.player_target_valid(g)))
+        .count()
+    };
+    let hold = |sim: &mut SimSession, gun: Vec3| {
+        let i = sim.player_vehicle_index().unwrap();
+        let at = (gun + Vec3::X * 20.).with_y(gun.y + 5.);
+        sim.vehicles[i].position = at;
+        sim.vehicles[i].velocity = Vec3::ZERO;
+        sim.vehicles[i].cheat_invincible = true;
+    };
+    for v in &mut sim.vehicles[1..] {
+        v.mission_hidden = true;
+    }
+    let in_reach = |sim: &mut SimSession, gun| {
+        hold(sim, gun);
+        near(sim)
+    };
+    let gun = guns[(0..guns.len())
+        .max_by_key(|&i| in_reach(&mut sim, guns[i]))
+        .unwrap()];
+    let count = in_reach(&mut sim, gun).min(6);
+    assert!(count > 2, "{count} guns");
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..count {
+        sim.cycle_target(Some(false));
+        seen.extend(sim.target_lock.targeted_vehicle_id);
+        for _ in 0..4 * 80 {
+            hold(&mut sim, gun);
+            sim.step(FIXED_DT, &PlayerCommand::default());
+        }
+    }
+    assert_eq!(seen.len(), count);
+}
+
+fn hide_from(sim: &mut SimSession, first: usize) {
+    for v in &mut sim.vehicles[first..] {
+        v.mission_hidden = true;
+    }
+}
+
+fn shot(class: WeaponClass, owner: u32, position: Vec3, velocity: Vec3) -> Projectile {
+    Projectile {
+        id: 900_000,
+        owner_vehicle_id: owner,
+        class,
+        position,
+        velocity,
+        max_speed: 5.,
+        damage: 10.,
+        splash_radius: 0.,
+        remaining_life: 5.,
+        target_vehicle_id: None,
+        cosmetic: false,
+        from_handgun: true,
+        flight: Default::default(),
+    }
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave334_a_paint_cloud_grows_and_paints_every_car_in_it() {
+    let mut sim = load(GameMode::KillFest);
+    hide_from(&mut sim, 2);
+    let at = sim.vehicles[0].position + Vec3::Y * 200.;
+    let owner = sim.vehicles[1].id;
+    let mut cloud = shot(WeaponClass::DropperPaint, owner, at, Vec3::NEG_Z * 8.);
+    cloud.damage = 0.;
+    sim.projectiles.push(cloud);
+    let mut steps = 0;
+    while !sim.projectiles.is_empty() {
+        let middle = at + Vec3::new(0., 1.28, -12.8);
+        // After two seconds the cloud is 2.9 m wide there; both cars wait inside it from then on.
+        for (car, side) in sim.vehicles.iter_mut().zip([-2., 2.]) {
+            let far = if steps < 160 { 50. } else { 0. };
+            car.position = middle + Vec3::X * side + Vec3::Y * far;
+            car.velocity = Vec3::ZERO;
+        }
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        steps += 1;
+        if steps == 160 {
+            assert!(sim.projectiles[0].position.distance(middle) < 0.02);
+            assert!(
+                sim.vehicles[..2]
+                    .iter()
+                    .all(|v| v.threats.paint_control_timer == 0.)
+            );
+        } else if steps == 162 {
+            // Its own sprayer too.
+            assert!(
+                sim.vehicles[..2]
+                    .iter()
+                    .all(|v| v.threats.paint_control_timer > 7.8)
+            );
+        }
+    }
+    assert!((399..=401).contains(&steps), "{steps}");
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave334_a_mine_breaks_what_stands_next_to_it() {
+    use crate::weapons::{Hazard, HazardKind};
+    let mut sim = crate::tests::load_test_session_mode("m07", GameMode::KillFest, false).unwrap();
+    let tower = Vec3::new(892.716_9, 22.061_4, 779.868_4);
+    // The tower's own origin is off to one side of its middle.
+    let prop = |sim: &SimSession| {
+        let far = |p: &&crate::world::BreakableProp| p.center.distance(tower);
+        let p = (sim.world.breakables.iter())
+            .min_by(|a, b| far(a).total_cmp(&far(b)))
+            .unwrap();
+        (p.broken, p.hp, far(&p))
+    };
+    assert!(!prop(&sim).0);
+    sim.hazards.push(Hazard {
+        source_driver: None,
+        id: 900_000,
+        owner_vehicle_id: 1,
+        kind: HazardKind::ProximityMine,
+        position: tower + Vec3::X * 9.375,
+        radius: 3.,
+        damage: 7500.,
+        remaining_life: FIXED_DT * 0.5,
+        arm_delay: 0.,
+        fire_strip: Default::default(),
+        mine_sensor_is_driver: false,
+        cosmetic: false,
+    });
+    sim.step(FIXED_DT, &PlayerCommand::default());
+    assert!(prop(&sim).0, "{:?}", prop(&sim));
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave334_a_bullet_stops_at_the_nearest_person_and_only_others_feel_the_blast() {
+    let mut sim = load(GameMode::KillFest);
+    hide_from(&mut sim, 1);
+    let at = sim.vehicles[0].position + Vec3::Y * 200.;
+    for (peer_id, x) in [(8, 2.), (9, 1.)] {
+        sim.remote_pedestrians.push(crate::RemotePedestrian {
+            peer_id,
+            position: at + Vec3::X * x,
+            ..Default::default()
+        });
+    }
+    let fire = |sim: &mut SimSession, class, splash_radius| {
+        let mut round = shot(class, 7, at + Vec3::Y, Vec3::X * 200.);
+        round.splash_radius = splash_radius;
+        sim.projectiles.push(round);
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        (sim.events.iter())
+            .filter_map(|e| match e {
+                SimEvent::VehicleHit {
+                    target_id, damage, ..
+                } => Some((*target_id, *damage)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(fire(&mut sim, WeaponClass::Slug, 0.), [(9, 10.)]);
+    let hits = fire(&mut sim, WeaponClass::Rocket, 6.);
+    assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), [9, 8]);
+    assert!(hits[0].1 == 10. && hits[1].1 < 10.);
+}

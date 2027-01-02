@@ -484,6 +484,7 @@ impl PedestrianState {
         events: &[crate::SimEvent],
         first: usize,
         blasts: &[crate::weapons::BlastSource],
+        me: crate::weapons::Person,
         scale: f32,
         hits: &mut Vec<FootHit>,
     ) {
@@ -500,7 +501,7 @@ impl PedestrianState {
             };
             let source = blasts.iter().find(|b| b.event == index);
             let distance = ped_pos.distance(epos);
-            if erad <= 0. || distance > erad {
+            if erad <= 0. || distance > erad || source.is_some_and(|b| b.struck == Some(me)) {
                 continue;
             }
             let (raw, scripted) = if let Some(b) = source {

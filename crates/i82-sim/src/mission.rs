@@ -1981,7 +1981,7 @@ impl MissionRuntime {
             }
             let scale = scale(teams[&id]);
             let mut hits = Vec::new();
-            ped.collect_blasts(events, first, blasts, scale, &mut hits);
+            ped.collect_blasts(events, first, blasts, Some(person_id(id)), scale, &mut hits);
             if let Some(cars) = cars.as_deref_mut() {
                 for car in cars {
                     if let Some((damage, _)) = ped.car_impact(car)

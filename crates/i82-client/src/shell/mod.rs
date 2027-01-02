@@ -1120,6 +1120,24 @@ fn fit_sound(now_secs: f32) -> &'static str {
     ["fit0.wav", "fit1.wav", "fit2.wav"][(pick % 3) as usize]
 }
 
+/// Shell 0x10066cd4: each button sound has one voice, and a press while it sounds is not heard twice.
+fn button_voice_free(wav: &str, now_secs: f32) -> bool {
+    thread_local!(static ENDS: std::cell::Cell<[f32; 3]> = const { std::cell::Cell::new([0.; 3]) });
+    let (voice, length) = match wav {
+        "btover.wav" => (0, 0.023),
+        "btclick.wav" => (1, 0.151),
+        "listclick.wav" => (2, 0.179),
+        _ => return true,
+    };
+    let mut ends = ENDS.get();
+    let free = now_secs >= ends[voice];
+    if free {
+        ends[voice] = now_secs + length;
+        ENDS.set(ends);
+    }
+    free
+}
+
 #[allow(clippy::too_many_arguments)]
 fn play_shell_sfx(
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] commands: &mut Commands,
@@ -1130,10 +1148,13 @@ fn play_shell_sfx(
         &mut Assets<AudioSource>,
     >,
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] vfs: &dyn i82_vfs::VfsProvider,
-    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] now_secs: f32,
+    now_secs: f32,
     wav: &str,
     vol: f32,
 ) {
+    if !button_voice_free(wav, now_secs) {
+        return;
+    }
     #[cfg(target_arch = "wasm32")]
     {
         crate::wasm_push_audio_event(wav, vol);
@@ -1145,6 +1166,27 @@ fn play_shell_sfx(
         i82_audio::play_one_shot(commands, bank, vfs, assets, wav, vol, now_secs, 0.03);
         bank.sfx_volume = saved_sfx;
     }
+}
+
+/// Why the rules of the room we are in refuse the car in the garage.
+fn own_car_refused(
+    shell: &ShellState,
+    catalog: &ShellCatalogRes,
+    net: &ShellNetClient,
+) -> Option<String> {
+    let car = shell.current_vehicle(catalog);
+    let all_weapons = weapons_with_lost(&catalog.garage, shell.lost_features);
+    let totals = (shell.garage).compute_totals(&car, &catalog.garage, shell.lost_features);
+    let errs = garage::room_rule_violations(
+        &car,
+        &totals,
+        &shell.garage.placements,
+        &all_weapons,
+        net.room_max_value,
+        &net.room_max_weight_class,
+        &net.room_restrict_flags,
+    );
+    (!errs.is_empty()).then(|| format!("ROOM RULE: {}", errs.join(" | ")))
 }
 
 /// Keys of Lost Features that only work alone: save here, go back to it, and slow motion.
@@ -1160,13 +1202,18 @@ fn lost_keys_system(
         return;
     };
     let may = shell.lost_features && sim.session.local_peer_id.is_none();
-    if may && !shell.open && !shell.ingame_chat_open {
-        *slow ^= keys.just_pressed(sim.keybindings.slow_motion);
+    // The sheet of a lost mission offers the saved moment too.
+    let sheet = shell.open && shell.match_result.is_some() && shell.focused_field.is_none();
+    if may && (sheet || !shell.open) && !shell.ingame_chat_open {
+        *slow ^= !sheet && keys.just_pressed(sim.keybindings.slow_motion);
         for (key, action) in [
             (KeyCode::F6, ShellAction::SaveMoment),
             (KeyCode::F8, ShellAction::LoadMoment),
         ] {
-            if keys.just_pressed(key) && !sim.keybindings.uses(key) {
+            if (!sheet || key == KeyCode::F8)
+                && keys.just_pressed(key)
+                && !sim.keybindings.uses(key)
+            {
                 actions.actions.push(action);
             }
         }
@@ -1971,6 +2018,13 @@ fn shell_button_system(
                 shell.dirty = true;
             }
             ShellAction::MpToggleReady => {
+                if !net.local_ready
+                    && let Some(why) = own_car_refused(&shell, &catalog, &net)
+                {
+                    shell.status_message = Some(why);
+                    shell.dirty = true;
+                    continue;
+                }
                 net.local_ready = !net.local_ready;
                 net.send_ws_json(
                     serde_json::json!({ "type": "set_ready", "ready": net.local_ready })
@@ -2762,27 +2816,12 @@ fn shell_button_system(
                 }
                 // Enforce all active multiplayer room rules (budget, weight class, weapon bans)
                 // using the single shared `room_rule_violations` validator (Wave 210).
-                if net.ws_connected {
-                    let car = shell.current_vehicle(&catalog);
-                    let all_weapons = weapons_with_lost(&catalog.garage, shell.lost_features);
-                    let totals =
-                        shell
-                            .garage
-                            .compute_totals(&car, &catalog.garage, shell.lost_features);
-                    let errs = crate::shell::garage::room_rule_violations(
-                        &car,
-                        &totals,
-                        &shell.garage.placements,
-                        &all_weapons,
-                        net.room_max_value,
-                        &net.room_max_weight_class,
-                        &net.room_restrict_flags,
-                    );
-                    if !errs.is_empty() {
-                        shell.status_message = Some(format!("ROOM RULE: {}", errs.join(" | ")));
-                        shell.dirty = true;
-                        continue;
-                    }
+                if net.ws_connected
+                    && let Some(why) = own_car_refused(&shell, &catalog, &net)
+                {
+                    shell.status_message = Some(why);
+                    shell.dirty = true;
+                    continue;
                 }
                 // The match takes the car when it starts; driving now would leave the others waiting.
                 if net.ws_connected && (!shell.has_launched_game || shell.game_over()) {
@@ -3968,6 +4007,16 @@ fn shell_net_and_art_poll_system(
             } else {
                 Vec::new()
             };
+            // Parked cars stand still, so they need not go out twenty times a second.
+            net.parked_accum += 0.05;
+            let parked = net.is_host().then(|| sim.session.mp_parked_poses());
+            let parked = parked.filter(|cars| {
+                let moves = |v: [f32; 3]| Vec3::from(v).length_squared() > 0.01;
+                net.parked_accum >= 0.5 || cars.iter().any(|c| moves(c.vel))
+            });
+            if parked.is_some() {
+                net.parked_accum = 0.0;
+            }
             let turret_yaw = sim
                 .session
                 .vehicle_weapons
@@ -4040,6 +4089,7 @@ fn shell_net_and_art_poll_system(
                 "wheels": player.wire_wheels(),
                 "regen": player.is_regenerating().then_some(true),
                 "touched": sim.session.touched(),
+                "parked": parked,
                 "bots": bots,
             });
             net.send_ws_json(pkt.to_string());
@@ -4401,8 +4451,16 @@ fn handle_ws_packet(
                     .collect();
             }
             let changed = v.get("setup").is_some_and(|setup| net.take_setup(setup));
+            let mut active_sim = active_sim;
             if changed && !net.is_host() {
-                net.announce(active_sim, "Attention! Host changed game setup".into());
+                net.announce(
+                    active_sim.as_deref_mut(),
+                    "Attention! Host changed game setup".into(),
+                );
+            }
+            // New limits count for the cars that are in the room already, too.
+            if let Some(why) = (shell.as_deref()).and_then(|sh| own_car_refused(sh, catalog, net)) {
+                net.announce(active_sim, format!("{why}. Pick another car."));
             }
             // Those belong to the game that was running when we joined.
             if ty != "match_changed" || arena != net.current_arena {
@@ -4548,6 +4606,11 @@ fn handle_ws_packet(
                     sim.session.set_remote_regen(pid, regen == Some(true));
                     if let Some(id) = p.get("touched").and_then(|x| x.as_u64()) {
                         sim.session.remote_touch(pid, id as u32);
+                    }
+                    if !net.is_host()
+                        && let Some(cars) = p.get("parked").and_then(|c| c.as_array())
+                    {
+                        apply_parked_cars(&mut sim.session, cars, vfs);
                     }
                     if !net.is_host()
                         && let Some(bots) =
@@ -4795,6 +4858,38 @@ fn apply_host_bots(
         session.set_remote_magnet(bid, json_f32(b, "magnet"));
         session.set_remote_wheels(bid, json_wheels(b));
     }
+}
+
+/// Shows the empty cars of the map, which the host keeps.
+fn apply_parked_cars(
+    session: &mut i82_sim::SimSession,
+    cars: &[serde_json::Value],
+    vfs: &dyn i82_vfs::VfsProvider,
+) {
+    let text = |c: &serde_json::Value, key: &str| {
+        let value = c.get(key).and_then(|s| s.as_str());
+        value.unwrap_or_default().to_string()
+    };
+    let mut ids = Vec::new();
+    for c in cars {
+        let id = c.get("peer_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        let vehicle = text(c, "vehicle");
+        session.upsert_parked_car(
+            id,
+            text(c, "name"),
+            vehicle.clone(),
+            json_vec3(c.get("pos")),
+            json_quat(c.get("rot")),
+            json_vec3(c.get("vel")),
+            c.get("destroyed").and_then(|x| x.as_bool()) == Some(true),
+        );
+        let _ = session.try_apply_remote_vdf_by_name(id, &vehicle, vfs);
+        let flags = c.get("flags").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+        let blown = c.get("wheel_blown").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+        session.set_remote_vehicle_visuals(id, 0.0, flags, blown, 0);
+        ids.push(id);
+    }
+    session.keep_parked_cars(&ids);
 }
 
 fn json_wheels(v: &serde_json::Value) -> u8 {
@@ -5207,6 +5302,15 @@ mod tests {
     }
 
     /// Feeds the host's own packets to a joining player's game.
+    #[test]
+    fn a_button_sound_has_one_voice() {
+        assert!(super::button_voice_free("btclick.wav", 10.0));
+        assert!(!super::button_voice_free("btclick.wav", 10.08));
+        assert!(super::button_voice_free("listclick.wav", 10.08));
+        assert!(super::button_voice_free("btclick.wav", 10.16));
+        assert!(super::button_voice_free("notfit.wav", 10.16));
+    }
+
     #[test]
     #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn joiners_see_target_and_finish_with_the_hosts_bots() {

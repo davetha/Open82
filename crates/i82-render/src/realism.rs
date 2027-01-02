@@ -908,7 +908,8 @@ pub fn cinematic_components() -> (ColorGrading, Vignette, ChromaticAberration) {
     // One shared section keeps the curve continuous.
     let curve = ColorGradingSection {
         saturation: 1.02,
-        contrast: 1.03,
+        // Not `contrast`: that takes 0.015 off everything and left shaded ground at night black.
+        gain: 1.03,
         ..default()
     };
     (

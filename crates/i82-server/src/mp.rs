@@ -9,6 +9,7 @@ use i82_sim::catalog::{
     VehicleCatalogEntry, default_brakes_tiers, default_engine_tiers, default_suspension_tiers,
     default_transmission_tiers, scan_weapons,
 };
+use i82_sim::{FIRST_PARKED_ID, MAX_PARKED, is_parked_id};
 use i82_vfs::VfsProvider;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock, broadcast, watch};
@@ -71,7 +72,7 @@ const OFFICIAL_ROOMS: [(&str, &str, &str, &str, &str); 3] = [
     ),
 ];
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BotPose {
     pub peer_id: u32,
     pub name: String,
@@ -99,8 +100,11 @@ pub struct BotPose {
 
 impl BotPose {
     fn valid_for_slot(&self, slot: usize) -> bool {
-        self.peer_id == FIRST_BOT_ID + slot as u32
-            && self.name.len() <= 128
+        self.peer_id == FIRST_BOT_ID + slot as u32 && self.valid()
+    }
+
+    fn valid(&self) -> bool {
+        self.name.len() <= 128
             && (0..=4).contains(&self.team)
             && self.vehicle.len() <= 64
             && self.vehicle.ends_with(".vdf")
@@ -164,6 +168,13 @@ pub struct ExtendedPeerState {
     /// The car this player's own machine saw them touch while one of the two held the potato.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub touched: Option<u32>,
+    /// The host's empty cars of the map, whenever one moves and now and then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked: Option<Vec<BotPose>>,
+}
+
+fn valid_parked_cars(cars: &[BotPose]) -> bool {
+    cars.len() <= MAX_PARKED as usize && cars.iter().all(|c| is_parked_id(c.peer_id) && c.valid())
 }
 
 impl ExtendedPeerState {
@@ -1167,7 +1178,9 @@ impl RoomState {
             None => Some(peer_id),
             Some(id)
                 if self.host_peer_id == Some(peer_id)
-                    && (FIRST_BOT_ID..FIRST_BOT_ID + u32::from(self.ai_bots)).contains(&id) =>
+                    && (is_parked_id(id)
+                        || (FIRST_BOT_ID..FIRST_BOT_ID + u32::from(self.ai_bots))
+                            .contains(&id)) =>
             {
                 Some(id)
             }
@@ -1820,17 +1833,17 @@ impl MpHub {
             if rules.no_droppers {
                 room.active_hazards.clear();
             }
-            // Late joiners must not receive a build rejected on the new map.
-            let invalid: Vec<_> = room
-                .peers
-                .values()
-                .filter(|peer| self.check_car(peer.custom_vdf.as_deref(), room).is_err())
-                .map(|peer| peer.peer_id)
-                .collect();
-            for id in invalid {
-                if let Some(peer) = room.peers.get_mut(&id) {
-                    peer.custom_vdf = None;
-                }
+        }
+        // Late joiners must not receive a build that the map or the new limits reject.
+        let invalid: Vec<_> = room
+            .peers
+            .values()
+            .filter(|peer| self.check_car(peer.custom_vdf.as_deref(), room).is_err())
+            .map(|peer| peer.peer_id)
+            .collect();
+        for id in invalid {
+            if let Some(peer) = room.peers.get_mut(&id) {
+                peer.custom_vdf = None;
             }
         }
     }
@@ -2197,7 +2210,7 @@ impl MpHub {
     pub async fn handle_socket(self: Arc<Self>, mut socket: WebSocket) {
         let peer_id = loop {
             let id = self.next_peer_id.fetch_add(1, Ordering::Relaxed);
-            if id > 1 && !(FIRST_BOT_ID..FIRST_BOT_ID + u32::from(MAX_BOTS)).contains(&id) {
+            if id > 1 && !(FIRST_BOT_ID..FIRST_PARKED_ID + MAX_PARKED).contains(&id) {
                 break id;
             }
         };
@@ -2609,6 +2622,9 @@ impl MpHub {
                                             peer.wheel_blown = wheel_blown & 0x0F;
                                             peer.ped_anim = ped_anim;
                                             peer.ext = ext;
+                                            peer.ext.parked = (peer.ext.parked.take()).filter(|cars| {
+                                                r.host_peer_id == Some(peer_id) && valid_parked_cars(cars)
+                                            });
                                             let mut switched_to_other_stock = false;
                                             if let Some(v) = vehicle
                                                 && !v.trim().is_empty()
@@ -4838,7 +4854,7 @@ Vehicle_Data {
         guest
             .send(&join_packet(&room.room, "killfest", "Guest"))
             .await;
-        let guest_id = FIRST_BOT_ID + u32::from(MAX_BOTS) + 1;
+        let guest_id = FIRST_PARKED_ID + MAX_PARKED + 1;
         guest
             .expect("late bot settings", |p| {
                 matches!(p, ServerPacket::Welcome { peer_id, ai_bots: 1, ai_difficulty: 0, max_players: 3, .. } if *peer_id == guest_id)
@@ -4853,7 +4869,7 @@ Vehicle_Data {
         host.send(&change(7)).await;
         guest.expect("two humans leave one slot", one_easy).await;
         let mut packet = valid_state_packet();
-        if let ClientPacket::State { bots, .. } = &mut packet {
+        if let ClientPacket::State { bots, ext, .. } = &mut packet {
             bots.push(BotPose {
                 peer_id: FIRST_BOT_ID,
                 name: "Driver".into(),
@@ -4871,15 +4887,30 @@ Vehicle_Data {
                 wheels: None,
                 walker: None,
             });
+            let mut car = bots[0].clone();
+            car.peer_id = FIRST_PARKED_ID;
+            ext.parked = Some(vec![car]);
         }
         guest.send(&packet).await;
-        host.expect("guest cannot publish bot poses", |p| matches!(p, ServerPacket::PeerState { peer, bots } if peer.peer_id == guest_id && bots.is_empty())).await;
+        host.expect("guest cannot publish bot poses", |p| matches!(p, ServerPacket::PeerState { peer, bots } if peer.peer_id == guest_id && bots.is_empty() && peer.ext.parked.is_none())).await;
         host.send(&packet).await;
-        guest.expect("bot pose", |p| matches!(p, ServerPacket::PeerState { bots, .. } if bots.len() == 1 && bots[0].peer_id == FIRST_BOT_ID)).await;
+        guest.expect("bot pose", |p| matches!(p, ServerPacket::PeerState { bots, peer } if bots.len() == 1 && bots[0].peer_id == FIRST_BOT_ID && peer.ext.parked.as_ref().is_some_and(|c| c.len() == 1))).await;
+        // A parked car is no computer driver's.
+        if let ClientPacket::State { ext, .. } = &mut packet {
+            ext.parked.as_mut().unwrap()[0].peer_id = FIRST_BOT_ID;
+        }
+        host.send(&packet).await;
+        guest.expect("bad parked car", |p| matches!(p, ServerPacket::PeerState { bots, peer } if bots.len() == 1 && peer.ext.parked.is_none())).await;
         {
             let rooms = hub.rooms.read().await;
             let active = &rooms[&room.room];
             assert_eq!(active.combat_source(guest_id, Some(FIRST_BOT_ID)), None);
+            assert_eq!(active.combat_source(guest_id, Some(FIRST_PARKED_ID)), None);
+            assert!(
+                active
+                    .combat_source(host_id, Some(FIRST_PARKED_ID))
+                    .is_some()
+            );
             assert_eq!(active.combat_source(host_id, Some(FIRST_BOT_ID + 1)), None);
             assert_eq!(
                 active.combat_source(host_id, Some(FIRST_BOT_ID)),

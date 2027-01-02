@@ -238,7 +238,7 @@ impl SimSession {
             .map_or(1., |v| v.damage_scale);
         let mut hits = Vec::new();
         bot.ped
-            .collect_blasts(&self.events, 0, blasts, scale, &mut hits);
+            .collect_blasts(&self.events, 0, blasts, Some(bot.id), scale, &mut hits);
         for car in &mut self.vehicles {
             if let Some((damage, _)) = bot.ped.car_impact(car)
                 && damage > 0.

@@ -2125,7 +2125,7 @@ pub(super) fn bot_goal(
             .iter()
             .any(|t| t.carrier_vehicle_id == Some(bot.id))
     {
-        goal = nearest_pad(bot.position, world);
+        goal = bot.bot_pad.or_else(|| nearest_pad(bot.position, world));
     } else {
         match mode.mode {
             GameMode::CaptureTheTrout => {

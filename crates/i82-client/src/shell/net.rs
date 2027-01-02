@@ -114,6 +114,8 @@ pub struct ShellNetClient {
     pub room_max_weight_class: String,
     pub sync_launch: bool,
     pub local_ready: bool,
+    /// Seconds since the host last sent its parked cars.
+    pub parked_accum: f32,
     pub local_team: i32,
     pub peers: Vec<LobbyPeerInfo>,
     pub chat_log: Vec<String>,
@@ -184,6 +186,7 @@ impl ShellNetClient {
             room_max_weight_class: String::new(),
             sync_launch: false,
             local_ready: false,
+            parked_accum: 0.0,
             local_team: 0,
             peers: Vec::new(),
             chat_log: Vec::new(),

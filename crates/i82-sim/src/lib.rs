@@ -10,6 +10,8 @@ mod lamps;
 mod messages;
 pub mod mission;
 pub mod modes;
+mod parked_online;
+pub use parked_online::{FIRST_PARKED_ID, MAX_PARKED, is_parked_id};
 pub mod pedestrian;
 mod road_route;
 mod roster;
@@ -659,7 +661,7 @@ pub struct SimSession {
     /// Gentle touches of this tick, for the mission script only.
     soft_rams: Vec<(u32, u32)>,
     /// The empty cars of an arena as the map places them, with their weapons.
-    map_cars: Option<Vec<(VehicleState, Vec<WeaponSlot>, Vec<WeaponSlot>)>>,
+    map_cars: Option<Vec<parked_online::MapCar>>,
     /// The bridge falls were recorded with cautious drivers on the script paths.
     #[cfg(test)]
     pub(crate) recorded_drivers: bool,
@@ -2065,6 +2067,7 @@ impl SimSession {
         }
         if self.local_peer_id.is_some() {
             self.remove_mp_slots_from(0);
+            self.drop_parked_cars(|_| true);
         }
         if next.is_none() {
             // Nobody will move these cars again, and they would keep the solo bots away.
@@ -2113,7 +2116,9 @@ impl SimSession {
     }
 
     pub fn is_host_bot(&self, id: u32) -> bool {
-        self.mp_is_host && (FIRST_BOT_ID..FIRST_BOT_ID + u32::from(self.mp_ai_bots)).contains(&id)
+        self.mp_is_host
+            && (parked_online::is_parked_id(id)
+                || (FIRST_BOT_ID..FIRST_BOT_ID + u32::from(self.mp_ai_bots)).contains(&id))
     }
 
     pub fn set_mp_ai_config(
@@ -2125,6 +2130,11 @@ impl SimSession {
     ) {
         if self.local_peer_id.is_none() {
             return;
+        }
+        if is_host && !self.mp_is_host {
+            self.adopt_parked_cars();
+        } else if self.mp_is_host && !is_host {
+            self.drop_parked_cars(|_| true);
         }
         let count = bots.min(BOT_PRESETS.len() as u8);
         self.remove_mp_slots_from(if self.mp_is_host && !is_host {
@@ -2246,38 +2256,42 @@ impl SimSession {
             .filter_map(|slot| {
                 let id = FIRST_BOT_ID + u32::from(slot);
                 let v = self.vehicles.iter().find(|v| v.id == id)?;
-                Some(MpBotPose {
-                    peer_id: id,
-                    name: &v.driver_name,
-                    team: v.team,
-                    vehicle: &v.spec.vdf_file,
-                    pos: v.position.to_array(),
-                    rot: v.rotation.to_array(),
-                    vel: v.velocity.to_array(),
-                    destroyed: v.destroyed,
-                    steer: v.steer_angle,
-                    flags: v.wire_flags(),
-                    wheel_blown: v
-                        .wheel_blown
-                        .iter()
-                        .enumerate()
-                        .fold(0, |mask, (i, &blown)| mask | (u8::from(blown) << i)),
-                    seeking: seeking(v.bot_lock_target, v.bot_seeker, v.bot_lock_progress),
-                    magnet: Some(v.threats.magma_beacon_timer).filter(|t| *t > 0.),
-                    wheels: v.wire_wheels(),
-                    walker: self
-                        .bots_on_foot
-                        .iter()
-                        .find(|b| b.id == id)
-                        .map(|b| BotWalker {
-                            pos: b.ped.position.to_array(),
-                            yaw: b.ped.yaw,
-                            vel: b.ped.velocity.to_array(),
-                            anim: b.ped.wire_anim(),
-                        }),
-                })
+                Some(self.bot_pose(v))
             })
             .collect()
+    }
+
+    fn bot_pose<'a>(&'a self, v: &'a VehicleState) -> MpBotPose<'a> {
+        MpBotPose {
+            peer_id: v.id,
+            name: &v.driver_name,
+            team: v.team,
+            vehicle: &v.spec.vdf_file,
+            pos: v.position.to_array(),
+            rot: v.rotation.to_array(),
+            vel: v.velocity.to_array(),
+            destroyed: v.destroyed,
+            steer: v.steer_angle,
+            flags: v.wire_flags(),
+            wheel_blown: v
+                .wheel_blown
+                .iter()
+                .enumerate()
+                .fold(0, |mask, (i, &blown)| mask | (u8::from(blown) << i)),
+            seeking: seeking(v.bot_lock_target, v.bot_seeker, v.bot_lock_progress),
+            magnet: Some(v.threats.magma_beacon_timer).filter(|t| *t > 0.),
+            wheels: v.wire_wheels(),
+            walker: self
+                .bots_on_foot
+                .iter()
+                .find(|b| b.id == v.id)
+                .map(|b| BotWalker {
+                    pos: b.ped.position.to_array(),
+                    yaw: b.ped.yaw,
+                    vel: b.ped.velocity.to_array(),
+                    anim: b.ped.wire_anim(),
+                }),
+        }
     }
 
     /// The other player this player's missile seeker is locking onto.
@@ -2395,6 +2409,7 @@ impl SimSession {
     }
 
     pub fn strip_solo_bots(&mut self) {
+        self.note_map_cars();
         let mut keep_indices = Vec::new();
         let mut kept_ids = Vec::new();
         for (i, v) in self.vehicles.iter().enumerate() {
@@ -3573,11 +3588,16 @@ impl SimSession {
         // Slug also covers the handgun, so leave unidentified shots alone.
         let owner = self.vehicles.iter().position(|v| v.id == owner_vehicle_id);
         let mut flight = weapons::FlightState::default();
-        let mut max_speed = velocity.length().max(100.);
         let mut remaining_life = match class {
             WeaponClass::OrbitalUplink => weapons::LARS_DELAY,
             WeaponClass::Mortar => 15.,
+            WeaponClass::DropperPaint => weapons::paint_life(id, origin),
             _ => 2.,
+        };
+        let mut max_speed = if class == WeaponClass::DropperPaint {
+            remaining_life
+        } else {
+            velocity.length().max(100.)
         };
         if class != WeaponClass::Slug && class.is_round() {
             let slots = owner.and_then(|i| self.vehicle_weapons.get(i));
@@ -4338,7 +4358,8 @@ impl SimSession {
         if named {
             spec.vdf_file = clean_vdf;
         }
-        let mut v = VehicleState::spawn(vehicle_id, team, name, true, false, spec, pos, rot);
+        let parked = parked_online::is_parked_id(vehicle_id);
+        let mut v = VehicleState::spawn(vehicle_id, team, name, !parked, false, spec, pos, rot);
         v.velocity = vel;
         if destroyed {
             v.mark_wreck();
@@ -4773,6 +4794,7 @@ impl SimSession {
     }
 
     pub fn step(&mut self, dt: f32, cmd: &PlayerCommand) -> Vec<SimEvent> {
+        self.step_parked_cars();
         let first_round = self.next_id;
         // 0x1005f747: the script's own inputs replace the player's during a scene.
         let watching;
@@ -4962,8 +4984,15 @@ impl SimSession {
             self.vehicles[i].target_age = if recent { 0. } else { v.target_age + dt };
         }
         let current = self.target_lock.targeted_vehicle_id;
+        // A gun's driver is a person in the same list, so a gun stays recent the same way.
+        let recent_guns: Vec<u32> = (self.mission_runtime.iter())
+            .flat_map(MissionRuntime::targetable_bunkers)
+            .filter(|g| g.target_age <= 3.)
+            .map(|g| g.id)
+            .filter(|&id| (self.target_body(id)).is_some_and(|v| self.player_target_valid(v)))
+            .collect();
         for gun in (self.mission_runtime.iter_mut()).flat_map(MissionRuntime::bunkers_mut) {
-            let recent = Some(gun.id) == current;
+            let recent = Some(gun.id) == current || recent_guns.contains(&gun.id);
             gun.target_age = if recent { 0. } else { gun.target_age + dt };
         }
         if cmd.cycle_target_enemy {
@@ -5502,7 +5531,12 @@ impl SimSession {
                     // to reach a pad, and so on.
                     if !modes::needs_repair(veh, self.mode_runtime.mode) {
                         veh.bot_repair = 0.;
+                        veh.bot_pad = None;
                     } else {
+                        if veh.bot_pad.is_none() {
+                            veh.bot_pad =
+                                ai::RegenApproach::nearest(&self.regen_approaches, veh.position);
+                        }
                         let mut pick = |max: u32| {
                             0.1 * (1 + ai::crt_draw(&mut self.ai_gun_rng) % (max * 10)) as f32
                         };
@@ -5948,6 +5982,7 @@ impl SimSession {
             .or(self.pedestrian.driver_team)
             .or_else(|| self.vehicles.first().map(|v| v.team))
             .unwrap_or(0);
+        self.note_map_cars();
         let scale = |team| {
             self.damage_levels
                 .factor(self.ai_skill, self.local_peer_id.is_some(), user_team, team)
@@ -5991,25 +6026,6 @@ impl SimSession {
                 Some(0)
             }
         };
-        if self.map_cars.is_none() {
-            let empty = self.vehicles.iter().enumerate().filter(|(_, v)| {
-                self.mission_runtime.is_none() && !v.occupied && !v.is_player && !v.destroyed
-            });
-            let map_cars: Vec<_> = empty
-                .map(|(i, v)| {
-                    let (guns, specials) = (&self.vehicle_weapons, &self.vehicle_specials);
-                    let mut car = v.clone();
-                    car.map_car = Some(v.id);
-                    (car, guns[i].clone(), specials[i].clone())
-                })
-                .collect();
-            for v in &mut self.vehicles {
-                if map_cars.iter().any(|c| c.0.id == v.id) {
-                    v.map_car = Some(v.id);
-                }
-            }
-            self.map_cars = Some(map_cars);
-        }
         // The mark goes with the body, whoever drives it. Free once no such car stands anywhere.
         let mut standing: Vec<u32> = (self.vehicles.iter())
             .filter(|v| !v.mission_hidden)
@@ -6018,8 +6034,9 @@ impl SimSession {
         // One lost in a driver's hands returns to the place of a car that was cleared away.
         for (vi, veh) in self.vehicles.iter_mut().enumerate() {
             let cleared = veh.mission_hidden && veh.destroyed && !veh.occupied && !veh.is_player;
-            if self.mission_runtime.is_some() || !cleared || veh.driver_lost || veh.regen.is_some()
-            {
+            // Online the host's own rule brings them back.
+            let keeps = self.mission_runtime.is_some() || self.local_peer_id.is_some();
+            if keeps || !cleared || veh.driver_lost || veh.regen.is_some() {
                 continue;
             }
             let mut cars = self.map_cars.iter().flatten();
@@ -6097,7 +6114,8 @@ impl SimSession {
                     self.emitters.retire_mounts(veh.id);
                     // 0x10033122 frees the map's entry with the wreck, and a new car takes it.
                     let mut cars = self.map_cars.iter().flatten();
-                    let gone = |c: &u32| *c == mark || !standing.contains(c);
+                    let solo = self.local_peer_id.is_none();
+                    let gone = |c: &u32| solo && (*c == mark || !standing.contains(c));
                     if let Some((car, guns, specials)) =
                         cars.find(|c| c.0.map_car.as_ref().is_some_and(gone))
                     {
@@ -6475,6 +6493,7 @@ impl SimSession {
                 if self.remote_vehicle_ids.contains(&veh.id) {
                     veh.tick_magma(dt);
                     veh.tick_havik(dt);
+                    veh.tick_paint(dt);
                 } else {
                     veh.tick_attachments(dt);
                 }
@@ -6486,16 +6505,19 @@ impl SimSession {
                               p_start: Vec3,
                               beam_end: Option<Vec3>,
                               events: &mut Vec<SimEvent>| {
-            if shot.class == WeaponClass::OrbitalUplink {
-                // Only the timed blast damages a pedestrian.
+            if matches!(
+                shot.class,
+                WeaponClass::OrbitalUplink | WeaponClass::DropperPaint
+            ) {
+                // Only the timed blast damages a pedestrian, and paint is for cars.
                 return None;
             }
             let p_end = beam_end.unwrap_or_else(|| shot.position_after(dt));
             // Keep a hit at fraction zero when a ray starts inside an
             // obstruction. Only a stationary shell needs the point test.
-            if matches!(shot.class, WeaponClass::Laser | WeaponClass::Flame)
-                || (shot.class == WeaponClass::Mortar && shot.velocity != Vec3::ZERO)
-            {
+            let beam = matches!(shot.class, WeaponClass::Laser | WeaponClass::Flame);
+            let through = beam || shot.class == WeaponClass::Mortar;
+            if beam || (shot.class != WeaponClass::AcidThrower && p_start != p_end) {
                 let local = (self.player_control == ControlMode::OnFoot
                     && self.pedestrian.health > 0.
                     && shot.owner_vehicle_id != local_vid_for_ped)
@@ -6504,6 +6526,7 @@ impl SimSession {
                     .remote_pedestrians
                     .iter()
                     .filter(|p| p.peer_id != shot.owner_vehicle_id && !p.is_dead())
+                    .filter(|_| through || !shot.cosmetic)
                     .map(|p| (Some(p.peer_id), p.position));
                 let (position, peer) =
                     weapons::beam_pedestrian(p_start, p_end, local.into_iter().chain(peers))?;
@@ -6530,7 +6553,7 @@ impl SimSession {
                         });
                     }
                 }
-                return Some((position, peer.is_none()));
+                return Some((position, peer));
             }
             let acid = shot.class == WeaponClass::AcidThrower;
             let person_hit = |feet: Vec3| -> Option<Vec3> {
@@ -6552,6 +6575,7 @@ impl SimSession {
             let p_handgun = shot.from_handgun;
             let p_cosmetic = shot.cosmetic;
             let mut hit_ped = None;
+            let mut struck = None;
 
             if self.player_control == ControlMode::OnFoot
                 && self.pedestrian.health > 0.0
@@ -6576,6 +6600,7 @@ impl SimSession {
                     }
                     if let Some(contact) = person_hit(rp.position) {
                         hit_ped = Some(contact);
+                        struck = Some(rp.peer_id);
                         if p_class == WeaponClass::AcidThrower {
                             break;
                         }
@@ -6592,7 +6617,7 @@ impl SimSession {
                     }
                 }
             }
-            hit_ped.map(|position| (position, hit_local))
+            hit_ped.map(|position| (position, struck))
         };
         self.launched.clear();
         if self.local_peer_id.is_some() {
@@ -6652,6 +6677,7 @@ impl SimSession {
                 &self.events,
                 0,
                 &blasts,
+                None,
                 pedestrian_scale,
                 &mut foot_hits,
             );
@@ -6806,6 +6832,7 @@ impl SimSession {
                 &self.events,
                 before_vm,
                 &blasts,
+                None,
                 pedestrian_scale,
                 &mut foot_hits,
             );
@@ -6820,6 +6847,21 @@ impl SimSession {
         self.hurt_mission_people(before_vm, &blasts, false);
         if let Some(rt) = &self.mission_runtime {
             self.remote_pedestrians = rt.people();
+        }
+        for blast in blasts.iter().filter(|b| b.props) {
+            if let Some(&SimEvent::Explosion {
+                position, radius, ..
+            }) = self.events.get(blast.event)
+            {
+                self.world.blast_props(
+                    position,
+                    blast.class,
+                    blast.damage,
+                    radius,
+                    None,
+                    &mut self.events,
+                );
+            }
         }
         // A peer never runs our blasts, so the splash on their body is ours to report.
         for blast in &blasts {
@@ -6838,6 +6880,7 @@ impl SimSession {
                 .remote_pedestrians
                 .iter()
                 .filter(|p| !p.is_dead() && !mission::is_person(p.peer_id))
+                .filter(|p| blast.struck != Some(Some(p.peer_id)))
             {
                 let damage = blast.damage
                     * weapons::splash_falloff(blast.class, peer.position.distance(center), radius);
@@ -7354,6 +7397,11 @@ impl SimSession {
         if let Some(id) = self.next_target(friendly_only) {
             if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == id) {
                 v.target_age = 0.;
+            }
+            for gun in (self.mission_runtime.iter_mut()).flat_map(MissionRuntime::bunkers_mut) {
+                if gun.id == id {
+                    gun.target_age = 0.;
+                }
             }
             self.target_lock = TargetLockState {
                 targeted_vehicle_id: Some(id),
@@ -8760,7 +8808,7 @@ mod tests {
             sim.set_mp_ai_config(7, 1, true, &vfs);
             assert_eq!(names(&sim), expected);
             assert_eq!(expected[5], last);
-            if level == "m02" {
+            if level == "m02.msa" {
                 assert_eq!(expected[3..6], ["Golfer1", "Golfer2", "Golfer3"]);
             }
             assert_eq!(
@@ -13147,6 +13195,14 @@ mod tests {
             assert_eq!(sim.world.regen_pads.len(), count, "{level}");
             // Each Tube is one way. Opposing or perpendicular approaches
             // are distinct MSA placements, each with its own marker.
+            if level == "m02.msa" {
+                // Nearer to where the first tube's path starts, though the second pad is nearer.
+                let from = Vec3::new(1040.61377, 9.96, 703.71704);
+                let pads = &sim.world.regen_pads;
+                assert!(pads[1].position.distance(from) < pads[0].position.distance(from));
+                let picked = ai::RegenApproach::nearest(&sim.regen_approaches, from);
+                assert_eq!(picked, Some(pads[0].position));
+            }
             for (i, ramp) in ramps.iter().enumerate() {
                 let base = Vec3::from_array(ramp.position);
                 let rot = placement_rotation(ramp);

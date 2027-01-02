@@ -706,6 +706,15 @@ impl ShotPuffs {
             if p.class == WeaponClass::DropperPaint {
                 if self.last.insert(p.id, p.position).is_none() {
                     self.add(PuffKind::Paint, p.position, p.velocity);
+                    // The same cloud the cars get painted by, one step on already.
+                    if let Some(puff) = self.puffs.last_mut()
+                        && p.remaining_life < p.max_speed
+                    {
+                        puff.life = p.max_speed;
+                        puff.age = p.max_speed - p.remaining_life;
+                        puff.vel = p.velocity;
+                        puff.accel = -p.velocity / p.remaining_life.max(0.01);
+                    }
                 }
             } else if p.class == WeaponClass::Rocket {
                 self.ribbons.entry(p.id).or_default().extend(p.position);

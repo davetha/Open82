@@ -3924,7 +3924,7 @@ fn sync_retail_bitmap_hud_system(
     }
 
     // M1: update pooled floating world-space name labels for cars, pedestrians, and CTT bases.
-    let show_world = state.visible && !state.show_scoreboard;
+    let show_world = state.visible && !state.show_scoreboard && !state.show_wireframe_map;
     for (HudWorldLabelRoot(idx), mut node) in &mut wl_root_q {
         if show_world && let Some(lbl) = world_labels.labels.get(*idx) {
             set_left(

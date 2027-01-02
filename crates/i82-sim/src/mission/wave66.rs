@@ -318,7 +318,8 @@ fn wave66_hill_hold_brake_tiers_and_reverse() {
     step_vehicle(&mut car, hold, &sim.world, FIXED_DT);
     assert!(car.prev_wheel_comp[..3].iter().all(|&c| c > 0.));
     assert_eq!(car.prev_wheel_comp[3], 0.);
-    assert!(car.velocity.z > 0.);
+    // 0x10062150 asks for ground, not for all four wheels.
+    assert_eq!(car.velocity.z, 0.);
 }
 
 #[test]
@@ -674,5 +675,42 @@ fn wave66_retail_bridge_surface_splash() {
             .damage_breakables_near(vertex + 2. * d, 4., 100., Vec3::ZERO);
         let loss = hp - sim.world.breakables[prop].hp;
         assert!((loss - 75.).abs() < 0.05, "{name} {loss}");
+    }
+}
+
+/// 0x10062150: a car that has all but stopped stays where it is, whatever the slope.
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave334_a_stopped_car_rests_on_any_slope() {
+    let mut sim = parked_session();
+    let p = Vec3::new(160., 12., 160.);
+    let mut car = sim.vehicles[0].clone();
+    car.is_player = true;
+    car.occupied = true;
+    for grade in [5_f32, 15., 25.] {
+        let rot = Quat::from_rotation_x(grade.to_radians());
+        sim.world.mesh_colliders.clear();
+        deck(&mut sim.world, p, rot);
+        car.reset_at(p, rot);
+        let idle = VehicleInput::default();
+        for _ in 0..40 {
+            step_vehicle(&mut car, idle, &sim.world, FIXED_DT);
+            car.velocity = Vec3::ZERO.with_y(car.velocity.y);
+        }
+        let at = car.position;
+        for _ in 0..400 {
+            step_vehicle(&mut car, idle, &sim.world, FIXED_DT);
+        }
+        assert!(
+            car.position.distance(at) < 0.1,
+            "{grade}: {}",
+            car.position - at
+        );
+        // Reversing, a push or the throttle wakes it.
+        let back = VehicleInput { brake: 1., ..idle };
+        for _ in 0..80 {
+            step_vehicle(&mut car, back, &sim.world, FIXED_DT);
+        }
+        assert!(car.position.distance(at) > 0.3, "{grade}");
     }
 }

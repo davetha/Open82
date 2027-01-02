@@ -1408,6 +1408,21 @@ impl Projectile {
         dir.y.abs() < 0.98
     }
 
+    /// The cloud drifts to a stop and grows (0x10191a40); nothing stops it. Returns its radius.
+    /// `max_speed` holds its whole life, and it starts with a little push upwards.
+    fn drift_paint(&mut self, dt: f32) -> f32 {
+        let life = self.max_speed;
+        if self.remaining_life >= life {
+            self.velocity.y += 4. / life;
+        }
+        let slowing = self.velocity / self.remaining_life.max(dt);
+        self.position += self.velocity * dt - slowing * (0.5 * dt * dt);
+        self.velocity -= slowing * dt;
+        self.remaining_life -= dt;
+        let k = (1. - self.remaining_life / life).min(1.);
+        0.5 + 7.5 * (k - 0.5 * k * k)
+    }
+
     pub(crate) fn position_after(&self, dt: f32) -> Vec3 {
         if self.class == WeaponClass::Mortar {
             // 0x101bd393 checks strict expiry *before* moving. Each live
@@ -2039,6 +2054,7 @@ impl Emitters {
                     let id = *next_id;
                     *next_id += 1;
                     spawned_proj_id = Some(id);
+                    let life = paint_life(id, sound_position);
                     projectiles.push(Projectile {
                         id,
                         owner_vehicle_id: shooter.id,
@@ -2047,10 +2063,10 @@ impl Emitters {
                         // 0x101bb874..0x101bb8d6 adds the full carrier
                         // velocity to the sprayer axis scaled by eight.
                         velocity: shooter.velocity - fwd * 8.,
-                        max_speed: 8.,
+                        max_speed: life,
                         damage: 0.0,
                         splash_radius: 0.,
-                        remaining_life: 1.2,
+                        remaining_life: life,
                         target_vehicle_id: None,
                         cosmetic: false,
                         from_handgun: false,
@@ -2462,8 +2478,6 @@ fn advance_projectile(
         proj.remaining_life -= travel_time;
         return (proj.remaining_life <= 0.00001).then_some((proj.position, None));
     }
-    // Only paint still uses the particle contact test. All three
-    // Karpoons share the round sweep via 0x101b0ce1.
     let pos = proj.position_after(travel_time);
     let ground = world.sample_ground(pos);
     if pos.y <= ground.height {
@@ -2787,6 +2801,13 @@ impl ProjectileWorld<'_> {
     }
 }
 
+/// Three to seven seconds (0x10191a46). Taken from the place, so as not to use up the game's
+/// random numbers.
+pub(crate) fn paint_life(id: u64, at: Vec3) -> f32 {
+    let mut seed = id as u32 ^ at.x.to_bits() ^ at.z.to_bits().rotate_left(11);
+    3. + (crate::ai::crt_draw(&mut seed) % 1000) as f32 / 250.
+}
+
 // Keep source and damage beside the event index. Cosmetic explosions
 // never enter this list, and the serialized Explosion stays unchanged.
 #[derive(Clone)]
@@ -2796,11 +2817,20 @@ pub(crate) struct BlastSource {
     pub damage: f32,
     pub scripted: bool,
     pub class: WeaponClass,
+    /// Scenery still has to feel it. A shot has already seen to that itself.
+    pub props: bool,
+    /// The person the shot hit outright feels no blast on top (0x10079bee).
+    pub struck: Option<Person>,
 }
+
+/// Somebody on foot by peer id, or the local player.
+pub(crate) type Person = Option<u32>;
 
 impl BlastSource {
     fn shot(event: usize, shot: &Projectile, vehicles: &[VehicleState]) -> Self {
         Self {
+            props: false,
+            struck: None,
             event,
             owner: Some(shot.owner_vehicle_id),
             damage: shot.damage,
@@ -2827,7 +2857,7 @@ pub(crate) fn step_with_decoys(
         Vec3,
         Option<Vec3>,
         &mut Vec<SimEvent>,
-    ) -> Option<(Vec3, bool)>,
+    ) -> Option<(Vec3, Person)>,
     visual_explosions: &mut Vec<SimEvent>,
     blasts: &mut Vec<BlastSource>,
 ) {
@@ -2885,6 +2915,33 @@ pub(crate) fn step_with_decoys(
             );
         }
         let first = events.len();
+        if proj.class == WeaponClass::DropperPaint {
+            let inside = proj.drift_paint(dt);
+            for i in 0..vehicles.len() {
+                // Ten splashes a second on a car that stays inside are plenty to see and to send.
+                if !vehicles[i].is_active()
+                    || vehicles[i].threats.paint_control_timer > 7.9
+                    || vehicles[i].position.distance(proj.position) > inside
+                {
+                    continue;
+                }
+                apply_projectile_hit(proj, proj.position, Some(i), vehicles, events, blasts);
+                if let ProjectileWorld::Live { next_status_id, .. } = &mut environment {
+                    vehicles[i].threats.register_damage(next_status_id);
+                }
+            }
+            if proj.remaining_life <= 0. {
+                environment.finish_shot(proj, None, events, first);
+                return false;
+            }
+            if let ProjectileWorld::Live {
+                mission: Some(rt), ..
+            } = &mut environment
+            {
+                rt.remember_shot(proj, vehicles);
+            }
+            return true;
+        }
         let beam = matches!(proj.class, WeaponClass::Laser | WeaponClass::Flame);
         let world: &SimWorld = match &environment {
             ProjectileWorld::ReadOnly(world) => world,
@@ -2992,8 +3049,9 @@ pub(crate) fn step_with_decoys(
         let clip = round.then(|| shell_hit.map_or(end, |(p, _)| p));
         if !beam
             && !burst
-            && let Some((position, local)) = pedestrian_hit(proj, start, clip, events)
+            && let Some((position, person)) = pedestrian_hit(proj, start, clip, events)
         {
+            let local = person.is_none();
             if local
                 && !proj.cosmetic
                 && proj.class != WeaponClass::AcidThrower
@@ -3009,10 +3067,13 @@ pub(crate) fn step_with_decoys(
                     radius: proj.splash_radius,
                     look: proj.class.blast_look(),
                 };
-                if proj.cosmetic || (local && proj.class != WeaponClass::IrMissile) {
+                if proj.cosmetic {
                     visual_explosions.push(explosion);
                 } else {
-                    blasts.push(BlastSource::shot(events.len(), proj, vehicles));
+                    blasts.push(BlastSource {
+                        struck: (proj.class != WeaponClass::IrMissile).then_some(person),
+                        ..BlastSource::shot(events.len(), proj, vehicles)
+                    });
                     events.push(explosion);
                 }
                 apply_projectile_hit(proj, position, None, vehicles, events, blasts);
@@ -3047,7 +3108,8 @@ pub(crate) fn step_with_decoys(
             } else {
                 None
             };
-            if let Some((position, local)) = ped {
+            if let Some((position, person)) = ped {
+                let local = person.is_none();
                 end_point = position;
                 hit_something = true;
                 if local
@@ -3267,6 +3329,8 @@ fn detonate(
         damage: hdmg,
         scripted: owner_scripted,
         class,
+        props: true,
+        struck: None,
     });
     events.push(explosion);
     let mut death_blasts: Vec<(Vec3, Option<u32>)> = Vec::new();
@@ -3520,6 +3584,8 @@ pub(crate) fn death_blast(
             damage: DEATH_BLAST_DAMAGE,
             scripted,
             class: WeaponClass::Rocket,
+            props: true,
+            struck: None,
         });
         events.push(SimEvent::Explosion {
             position: blast_pos,

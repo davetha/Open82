@@ -452,13 +452,9 @@ fn wave68_banked_split_traction_crest() {
             );
             assert!(yaw < 0.09 && omega < 0.35);
             assert!(car.braking && car.wheel_skidding[2] && car.wheel_skidding[3]);
-            if slope == 2. {
-                assert!(car.position.distance(settled) < 0.02 && car.speed_mps < 0.01);
-                assert!(healthy.speed_mps < 0.01);
-            } else {
-                assert!(car.position.z < settled.z - 0.15 && car.velocity.z < -0.2);
-                assert!(healthy.velocity.z > car.velocity.z && healthy.velocity.z < 0.);
-            }
+            // Where it runs out uphill it stays, on any slope (0x10062150).
+            assert!(car.position.distance(settled) < 0.02 && car.speed_mps < 0.01);
+            assert!(healthy.speed_mps < 0.01);
             // The DLL retains opposed spin while RPM is above idle.
             // Killing ignition must still clear both on the first tick.
             let mut coast = car.clone();
@@ -476,13 +472,12 @@ fn wave68_banked_split_traction_crest() {
             for _ in 0..28 {
                 step_vehicle(&mut car, VehicleInput::default(), &world, FIXED_DT);
                 assert!(!car.braking && car.rpm > 1050.);
-                // On 2 degrees of dry road the handbrake stopped it dead, so nothing opposes the spin.
-                let rear = slope == 6. || ice == 1;
-                assert_eq!(car.wheel_skidding, [false, false, rear, rear]);
+                assert!(!car.wheel_skidding[0] && !car.wheel_skidding[1]);
                 assert_eq!(car.tire_audio.skid.is_some(), car.skidding);
                 assert!(car.yaw.abs() < 0.09 && car.angular_velocity.y.abs() < 0.1);
             }
-            assert!(car.velocity.z < held - 0.15 && car.gear == 1);
+            assert!(held.abs() < 0.01 && car.velocity.z.abs() < 0.01);
+            assert_eq!(car.gear, 1);
             if slope == 2. {
                 for _ in 0..80 {
                     step_vehicle(&mut car, hold, &world, FIXED_DT);

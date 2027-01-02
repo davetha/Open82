@@ -476,6 +476,10 @@ fn wave67_heavy_brakes() {
                 surface.friction = if ice_side == Some(i) { 0.08 } else { 1.9 };
             }
             car.reset_at(p, rot);
+            if ice_side.is_some() {
+                // Standing, it would rest even on ice.
+                car.velocity = rot * Vec3::NEG_Z;
+            }
             // Isolate rear parking grip from the centered pedal's service
             // braking. A failed service circuit leaves the rear lock intact.
             let mut healthy = car.clone();
@@ -496,11 +500,12 @@ fn wave67_heavy_brakes() {
             );
             let mut release = car.clone();
             step_vehicle(&mut release, VehicleInput::default(), &sim.world, FIXED_DT);
-            assert!(release.velocity.z < -0.015 && !release.braking && release.gear == 1);
+            assert!(!release.braking && release.gear == 1);
             for _ in 0..39 {
                 step_vehicle(&mut release, VehicleInput::default(), &sim.world, FIXED_DT);
             }
-            assert!(release.position.z < p.z - 0.15);
+            // 0x10062150: once at rest it stays, without the handbrake too.
+            assert!(release.position.distance(car.position) < 0.05);
             let mut reverse = car.clone();
             step_vehicle(
                 &mut reverse,
@@ -517,7 +522,7 @@ fn wave67_heavy_brakes() {
             car.rotation = rot * Quat::from_rotation_x(0.025);
             step_vehicle(&mut car, hold, &sim.world, FIXED_DT);
             assert!(
-                car.prev_wheel_comp[2] < rear && car.velocity.z < 0.,
+                car.prev_wheel_comp[2] < rear && car.velocity.z <= 0.,
                 "{name} {:?} {:?}",
                 car.velocity,
                 car.prev_wheel_comp
