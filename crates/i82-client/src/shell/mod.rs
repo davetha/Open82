@@ -1446,12 +1446,14 @@ fn shell_button_system(
             ShellAction::TripSaveToSlot(idx) => {
                 let cur_mission = shell.trip_place();
                 let (cash, car) = (shell.trip_cash, shell.trip_car.clone());
+                let checkpoints = shell.trip_checkpoints.clone();
                 if let Some(slot) = shell.trip_save_slots.get_mut(idx) {
                     *slot = Some(crate::shell::state::TripSaveSlot {
                         mission: cur_mission.clone(),
                         completed: shell.completed_missions.clone(),
                         cash,
                         car,
+                        checkpoints,
                     });
                     shell.status_message = Some(format!(
                         "Saved Trip progress ({}, {}/17 cleared) to Slot {}",
@@ -1481,6 +1483,7 @@ fn shell_button_system(
                     shell.last_trip_mission = Some(slot.mission.clone());
                     shell.trip_cash = slot.cash;
                     shell.trip_car = slot.car;
+                    shell.trip_checkpoints = slot.checkpoints;
                     // The manual has you change the car now, before you drive on.
                     shell.has_launched_game = false;
                     shell.match_result = None;

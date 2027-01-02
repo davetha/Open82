@@ -74,6 +74,7 @@ impl ShellState {
             completed: self.completed_missions.clone(),
             cash: self.trip_cash,
             car: self.trip_car.clone(),
+            checkpoints: Vec::new(),
         });
     }
 

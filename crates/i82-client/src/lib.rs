@@ -555,6 +555,10 @@ pub struct ActiveSim {
     pub target_view_swapped: bool,
     /// Lost Feature: looking ahead through the binoculars.
     pub binoculars: bool,
+    /// Lost Feature: the car the view follows instead of the player's own.
+    pub watching: Option<u32>,
+    /// Lost Feature: how far back the chase view stands, 1 being the original's distance.
+    pub chase_distance: f32,
     /// How long the own car has been lying on its roof.
     pub on_roof_for: f32,
     /// The scores were opened for the finished match.
@@ -669,6 +673,12 @@ pub struct KeyBindings {
     pub team_chat: KeyCode,
     /// Named in the original's key list, but it did nothing there.
     pub binoculars: KeyCode,
+    /// "View Next Entity", "View Last Entity" and "Track Distance Plus"/"Minus": programmed in 1999
+    /// (0x100c415b, 0x100f812a), but left out of its key list.
+    pub view_next: KeyCode,
+    pub view_last: KeyCode,
+    pub view_farther: KeyCode,
+    pub view_nearer: KeyCode,
 }
 
 impl Default for KeyBindings {
@@ -723,6 +733,10 @@ impl Default for KeyBindings {
             chat: KeyCode::PageDown,
             team_chat: KeyCode::End,
             binoculars: KeyCode::KeyO,
+            view_next: KeyCode::Period,
+            view_last: KeyCode::Comma,
+            view_farther: KeyCode::NumpadAdd,
+            view_nearer: KeyCode::NumpadSubtract,
         }
     }
 }
@@ -781,6 +795,10 @@ impl KeyBindings {
             chat: KeyCode::PageDown,
             team_chat: KeyCode::End,
             binoculars: KeyCode::KeyO,
+            view_next: KeyCode::Period,
+            view_last: KeyCode::Comma,
+            view_farther: KeyCode::NumpadAdd,
+            view_nearer: KeyCode::NumpadSubtract,
         }
     }
 }
@@ -987,12 +1005,24 @@ impl KeyBindings {
         if let Some(k) = get("binoculars") {
             self.binoculars = k;
         }
+        if let Some(k) = get("view_next") {
+            self.view_next = k;
+        }
+        if let Some(k) = get("view_last") {
+            self.view_last = k;
+        }
+        if let Some(k) = get("view_farther") {
+            self.view_farther = k;
+        }
+        if let Some(k) = get("view_nearer") {
+            self.view_nearer = k;
+        }
     }
 
     pub fn to_json(&self) -> String {
         let f = |k: KeyCode| keycode_to_name(k).unwrap_or("KeyW");
         format!(
-            "{{\n  \"accelerate\": \"{}\",\n  \"brake\": \"{}\",\n  \"steer_left\": \"{}\",\n  \"steer_right\": \"{}\",\n  \"handbrake\": \"{}\",\n  \"fire\": \"{}\",\n  \"use_special\": \"{}\",\n  \"cycle_weapon\": \"{}\",\n  \"cycle_special\": \"{}\",\n  \"group_weapons\": \"{}\",\n  \"target_enemy\": \"{}\",\n  \"target_friendly\": \"{}\",\n  \"handgun\": \"{}\",\n  \"horn\": \"{}\",\n  \"exit_enter\": \"{}\",\n  \"map\": \"{}\",\n  \"start_engine\": \"{}\",\n  \"headlights\": \"{}\",\n  \"poetry\": \"{}\",\n  \"respawn\": \"{}\",\n  \"mute_audio\": \"{}\",\n  \"ped_roll_left\": \"{}\",\n  \"ped_roll_right\": \"{}\",\n  \"hardpoint_1\": \"{}\",\n  \"hardpoint_2\": \"{}\",\n  \"hardpoint_3\": \"{}\",\n  \"hardpoint_4\": \"{}\",\n  \"hardpoint_5\": \"{}\",\n  \"hardpoint_6\": \"{}\",\n  \"special_1\": \"{}\",\n  \"special_2\": \"{}\",\n  \"special_3\": \"{}\",\n  \"special_4\": \"{}\",\n  \"special_5\": \"{}\",\n  \"view_interior\": \"{}\",\n  \"view_chase\": \"{}\",\n  \"view_target\": \"{}\",\n  \"view_cinematic\": \"{}\",\n  \"look_left\": \"{}\",\n  \"look_right\": \"{}\",\n  \"look_back\": \"{}\",\n  \"show_scores\": \"{}\",\n  \"chat\": \"{}\",\n  \"team_chat\": \"{}\",\n  \"binoculars\": \"{}\"\n}}\n",
+            "{{\n  \"accelerate\": \"{}\",\n  \"brake\": \"{}\",\n  \"steer_left\": \"{}\",\n  \"steer_right\": \"{}\",\n  \"handbrake\": \"{}\",\n  \"fire\": \"{}\",\n  \"use_special\": \"{}\",\n  \"cycle_weapon\": \"{}\",\n  \"cycle_special\": \"{}\",\n  \"group_weapons\": \"{}\",\n  \"target_enemy\": \"{}\",\n  \"target_friendly\": \"{}\",\n  \"handgun\": \"{}\",\n  \"horn\": \"{}\",\n  \"exit_enter\": \"{}\",\n  \"map\": \"{}\",\n  \"start_engine\": \"{}\",\n  \"headlights\": \"{}\",\n  \"poetry\": \"{}\",\n  \"respawn\": \"{}\",\n  \"mute_audio\": \"{}\",\n  \"ped_roll_left\": \"{}\",\n  \"ped_roll_right\": \"{}\",\n  \"hardpoint_1\": \"{}\",\n  \"hardpoint_2\": \"{}\",\n  \"hardpoint_3\": \"{}\",\n  \"hardpoint_4\": \"{}\",\n  \"hardpoint_5\": \"{}\",\n  \"hardpoint_6\": \"{}\",\n  \"special_1\": \"{}\",\n  \"special_2\": \"{}\",\n  \"special_3\": \"{}\",\n  \"special_4\": \"{}\",\n  \"special_5\": \"{}\",\n  \"view_interior\": \"{}\",\n  \"view_chase\": \"{}\",\n  \"view_target\": \"{}\",\n  \"view_cinematic\": \"{}\",\n  \"look_left\": \"{}\",\n  \"look_right\": \"{}\",\n  \"look_back\": \"{}\",\n  \"show_scores\": \"{}\",\n  \"chat\": \"{}\",\n  \"team_chat\": \"{}\",\n  \"binoculars\": \"{}\",\n  \"view_next\": \"{}\",\n  \"view_last\": \"{}\",\n  \"view_farther\": \"{}\",\n  \"view_nearer\": \"{}\"\n}}\n",
             f(self.accelerate),
             f(self.brake),
             f(self.steer_left),
@@ -1038,6 +1068,10 @@ impl KeyBindings {
             f(self.chat),
             f(self.team_chat),
             f(self.binoculars),
+            f(self.view_next),
+            f(self.view_last),
+            f(self.view_farther),
+            f(self.view_nearer),
         )
     }
 
@@ -1630,6 +1664,40 @@ impl ActiveSim {
             && self.session.pedestrian.anim_state == i82_sim::PedAnimState::Punch
     }
 
+    /// The car the chase view follows.
+    fn followed_vehicle(&self) -> Option<&i82_sim::vehicle::VehicleState> {
+        let cars = &self.session.vehicles;
+        match self.watching {
+            Some(id) => cars.iter().find(|v| v.id == id),
+            None => self.session.player_vehicle_index().map(|i| &cars[i]),
+        }
+    }
+
+    /// Steps through the living cars; the player's own view comes between the last and the first.
+    fn watch_next(&mut self, step: isize) {
+        let own = self
+            .session
+            .player_vehicle_index()
+            .map(|i| self.session.vehicles[i].id);
+        let others: Vec<u32> = (self.session.vehicles.iter())
+            .filter(|v| !v.destroyed && !v.mission_hidden && Some(v.id) != own)
+            .map(|v| v.id)
+            .collect();
+        let now = (self.watching).and_then(|id| others.iter().position(|o| *o == id));
+        let places = others.len() as isize + 1;
+        let next = (now.map_or(0, |i| i as isize + 1) + step).rem_euclid(places);
+        self.watching = (next > 0).then(|| others[next as usize - 1]);
+        self.binoculars = false;
+        self.cam_mode = CameraMode::Chase;
+        if let Some(name) = self
+            .watching
+            .and(self.followed_vehicle())
+            .map(|v| v.driver_name.clone())
+        {
+            self.session.push_feed(name);
+        }
+    }
+
     pub fn snapshot_previous_poses(&mut self) {
         self.prev_vehicle_poses.clear();
         for v in &self.session.vehicles {
@@ -1818,6 +1886,7 @@ impl VfxAssets {
                 base_color_texture: t,
                 emissive: LinearRgba::new(4.8, 2.2, 0.5, 1.0),
                 alpha_mode: AlphaMode::Add,
+                fog_enabled: false,
                 unlit: true,
                 double_sided: true,
                 cull_mode: None,
@@ -1837,6 +1906,7 @@ impl VfxAssets {
                 ..default()
             })
         });
+        // Fog turns the black around an added picture into light: far flames became white dashes.
         let grdfir_mats: [Handle<StandardMaterial>; 16] = std::array::from_fn(|i| {
             let fname = format!("grdfir{:02}.bmp", i + 1);
             let t = load(&mut tex, images, &fname).or_else(|| flam_tex.clone());
@@ -1851,6 +1921,7 @@ impl VfxAssets {
                 base_color_texture: t,
                 emissive: LinearRgba::new(2.2, 1.45, 0.65, 1.0),
                 alpha_mode: AlphaMode::Add,
+                fog_enabled: false,
                 unlit: true,
                 double_sided: true,
                 cull_mode: None,
@@ -1922,6 +1993,7 @@ impl VfxAssets {
             materials.add(StandardMaterial {
                 base_color: puffs::tint(kind),
                 base_color_texture: picture,
+                fog_enabled: alpha_mode != AlphaMode::Add,
                 alpha_mode,
                 depth_bias: puffs::depth_bias(kind),
                 unlit: true,
@@ -1973,6 +2045,7 @@ impl VfxAssets {
                 base_color_texture: lasr_tex,
                 emissive: LinearRgba::new(9.0, 1.2, 0.8, 1.0),
                 alpha_mode: AlphaMode::Add,
+                fog_enabled: false,
                 unlit: true,
                 double_sided: true,
                 cull_mode: None,
@@ -1984,6 +2057,7 @@ impl VfxAssets {
                 base_color_texture: flame_tex,
                 emissive: LinearRgba::new(3.2, 1.6, 0.3, 1.0),
                 alpha_mode: AlphaMode::Add,
+                fog_enabled: false,
                 unlit: true,
                 double_sided: true,
                 cull_mode: None,
@@ -2049,6 +2123,7 @@ impl VfxAssets {
                 base_color_texture: flam_tex,
                 emissive: LinearRgba::new(5.5, 2.5, 0.4, 1.0),
                 alpha_mode: AlphaMode::Add,
+                fog_enabled: false,
                 unlit: true,
                 double_sided: true,
                 cull_mode: None,
@@ -2061,6 +2136,7 @@ impl VfxAssets {
                 base_color_texture: flare_tex,
                 emissive: LinearRgba::new(6.5, 5.2, 2.2, 1.0),
                 alpha_mode: AlphaMode::Add,
+                fog_enabled: false,
                 unlit: true,
                 double_sided: true,
                 cull_mode: None,
@@ -2083,6 +2159,7 @@ impl VfxAssets {
                 base_color_texture: laser_flare_tex,
                 emissive: LinearRgba::new(8.0, 1.6, 1.0, 1.0),
                 alpha_mode: AlphaMode::Add,
+                fog_enabled: false,
                 unlit: true,
                 double_sided: true,
                 cull_mode: None,
@@ -2208,6 +2285,7 @@ impl VfxAssets {
                 base_color_texture: electric_tex,
                 emissive: LinearRgba::new(5.5, 8.0, 12.0, 1.0),
                 alpha_mode: AlphaMode::Add,
+                fog_enabled: false,
                 unlit: true,
                 double_sided: true,
                 cull_mode: None,
@@ -3498,6 +3576,8 @@ pub fn spawn_playable_arena(
             cinematic_view: 0,
             target_view_swapped: false,
             binoculars: false,
+            watching: None,
+            chase_distance: 1.0,
             on_roof_for: 0.0,
             scores_at_end: false,
             match_end_yaw: 0.0,
@@ -3994,7 +4074,11 @@ fn hud_view(sim: &ActiveSim) -> CameraMode {
     let on_foot = sim.session.player_control == ControlMode::OnFoot;
     let wrecked = !on_foot && sim.session.awaiting_respawn();
     match sim.cam_mode {
-        _ if wrecked || sim.binoculars || match_end_view_active(&sim.session) => {
+        _ if wrecked
+            || sim.binoculars
+            || sim.watching.is_some()
+            || match_end_view_active(&sim.session) =>
+        {
             CameraMode::Cinematic
         }
         CameraMode::Target if !on_foot && sim.target_view_swapped => CameraMode::Cinematic,
@@ -4033,6 +4117,20 @@ fn seeker_lamp_on(warning: u8, t: f32) -> bool {
 
 pub fn chase_camera_pose_from_sim(sim_res: &ActiveSim) -> (Vec3, Vec3) {
     let sim = &sim_res.session;
+    // Away from the car's middle by the player's own factor, but never into a wall.
+    let chase = |v: &i82_sim::vehicle::VehicleState, pos: Vec3, rot: Quat| {
+        let yaw = sim_res.chase_yaw + sim_res.look_yaw_offset;
+        let (eye, look) = retail_chase_view(&v.spec, pos, rot, yaw, sim_res.chase_pitch);
+        let middle = pos + rot * v.spec.bbox_center;
+        (middle + (eye - middle) * sim_res.chase_distance, look)
+    };
+    if let Some(v) = sim_res.watching.and(sim_res.followed_vehicle()) {
+        let (pos, rot) = sim_res.interpolated_vehicle_pose(v.id, v.position, v.rotation);
+        let (eye, look) = chase(v, pos, rot);
+        let pivot = pos + Vec3::Y * (v.spec.half_height * 0.78 + 0.30);
+        let eye = clamp_camera_against_world(&sim.world, pivot, eye);
+        return (eye, eye + look);
+    }
     let mode = if sim_res.seen_from_outside() {
         CameraMode::Chase
     } else {
@@ -4097,13 +4195,7 @@ pub fn chase_camera_pose_from_sim(sim_res: &ActiveSim) -> (Vec3, Vec3) {
                 (pivot - fwd * 6.0 + Vec3::Y * 2.2, pivot + fwd * 8.0)
             }
             CameraMode::Chase | CameraMode::FreeCam | CameraMode::Cinematic => {
-                let (eye, look) = retail_chase_view(
-                    &v.spec,
-                    pos,
-                    rot,
-                    sim_res.chase_yaw + sim_res.look_yaw_offset,
-                    sim_res.chase_pitch,
-                );
+                let (eye, look) = chase(v, pos, rot);
                 (eye, eye + look)
             }
         };
@@ -4521,6 +4613,29 @@ pub fn step_simulation_system(
         sim_res.binoculars = !sim_res.binoculars;
     }
     sim_res.binoculars &= lost && !sim_res.session.awaiting_respawn();
+    // The original, too, only lets a single player look at others (0x100c4186).
+    let may_watch =
+        lost && sim_res.session.local_peer_id.is_none() && !sim_res.session.awaiting_respawn();
+    let step =
+        isize::from(keys.just_pressed(kb.view_next)) - isize::from(keys.just_pressed(kb.view_last));
+    if may_watch && step != 0 {
+        sim_res.watch_next(step);
+    }
+    if !may_watch
+        || sim_res.binoculars
+        || sim_res.cam_mode != CameraMode::Chase
+        || sim_res
+            .followed_vehicle()
+            .is_none_or(|v| v.destroyed || v.mission_hidden)
+    {
+        sim_res.watching = None;
+    }
+    let zoom = f32::from(keys.pressed(kb.view_farther)) - f32::from(keys.pressed(kb.view_nearer));
+    sim_res.chase_distance = if lost {
+        (sim_res.chase_distance * (zoom * time.delta_secs().min(0.1)).exp()).clamp(0.6, 4.0)
+    } else {
+        1.0
+    };
     // Retail U3 (`bindings.def`): when retail Numpad driving is active, free Arrow keys for
     // Look Left / Look Right / Look Back instead of hard-wiring them to steer/brake.
     let retail_numpad_driving = kb.accelerate == KeyCode::Numpad8
@@ -11720,8 +11835,7 @@ pub fn camera_controller_system(
         && sim_res.cam_mode != CameraMode::FreeCam
     {
         let dt = time.delta_secs().min(0.1);
-        if let Some(pidx) = sim_res.session.player_vehicle_index() {
-            let v = &sim_res.session.vehicles[pidx];
+        if let Some(v) = sim_res.followed_vehicle().cloned() {
             let (_, rot) = sim_res.interpolated_vehicle_pose(v.id, v.position, v.rotation);
             let fwd = (rot * Vec3::Z).normalize_or(Vec3::Z);
             let target_yaw = fwd.x.atan2(fwd.z);
@@ -17673,6 +17787,18 @@ mod tests {
             assert_eq!(loaded.fire, KeyCode::KeyF);
             assert_eq!(loaded.exit_enter, KeyCode::KeyE);
             assert_eq!(loaded.map, KeyCode::Tab);
+        }
+    }
+
+    #[test]
+    fn every_key_in_the_list_is_saved_and_read_back() {
+        use crate::shell::state::{KEYBIND_LABELS, get_keybind, set_keybind};
+        for (id, _) in KEYBIND_LABELS {
+            let mut kb = KeyBindings::default();
+            set_keybind(&mut kb, id, KeyCode::Backquote);
+            let mut read = KeyBindings::default();
+            read.apply_json(&kb.to_json());
+            assert_eq!(get_keybind(&read, id), KeyCode::Backquote, "{id}");
         }
     }
 

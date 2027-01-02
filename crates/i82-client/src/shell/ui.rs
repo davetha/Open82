@@ -5261,7 +5261,7 @@ fn render_lost_features_screen(
     spawn_push_btn(
         commands,
         parent,
-        "Lost Features Mod (Cut Bikes / UFO / Heli / Robot / m07a / Low Gravity / Cut Weapons / Cut Audio / Base Signs / Old Loading Screen / Binoculars / 3D Explosions / Desert Plants / Punch on Foot / Uncut Meeting at the Base)",
+        "Lost Features Mod (Cut Bikes / UFO / Heli / Robot / m07a / Low Gravity / Cut Weapons / Cut Audio / Base Signs / Old Loading Screen / Binoculars / View Other Cars / Chase Distance / 3D Explosions / Desert Plants / Punch on Foot / Uncut Meeting at the Base)",
         if shell.lost_features { "ON" } else { "OFF" },
         ShellAction::LostToggleMaster,
         chrome,

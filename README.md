@@ -102,7 +102,7 @@ Unlock hidden/cut 1999 disc artifacts — including the restored **Cut Motorcycl
 | Cycle Weapon / Group Weapons | `Tab` (Next Weapon) · `1–6` (Direct Slot) · `G` (Group All) |
 | Specials & Countermeasures | `E` (Activate) · `Q` (Next Special) · `7–0` / `-` (Direct Slot) |
 | Target Lock | `T` (Next Enemy) · `Y` (Next Friendly) · `F` (Cycle Friendly) |
-| Camera & Look | `F1` Interior · `F2` Chase · `F3` Target · `F4` Cinematic · `C` Cycle Cam · `F5` / `Delete` Scoreboard · `N` Mirror · `[` / `]` / `V` Look Left / Right / Back |
+| Camera & Look | `F1` Interior · `F2` Chase · `F3` Target · `F4` Cinematic · `C` Cycle Cam · `F5` / `Delete` Scoreboard · `N` Mirror · `[` / `]` / `V` Look Left / Right / Back · with Lost Features on: `O` Binoculars, `,` / `.` Watch Other Cars (solo), Numpad `+` / `-` Chase Distance |
 | On Foot | `W A S D` · `Shift` (Sprint) · `Ctrl` (Walk) · `Space` / `LMB` (Fire) · `Q` / `E` (Dodge Roll) · `J` (Jump) |
 | Exit / Enter Car & Interact | `X` (Exit/Enter Car & Use Switch) · `L` (Headlights) · `R` (Respawn) · `P` (Taurus Poetry VO) · `H` (Horn / Police Siren) · `M` (Wireframe Map) · `PgDn` (In-Game Chat) · `F9` (Debug Overlay) · `Esc` (DynaDyne 8200 Menu) |
 

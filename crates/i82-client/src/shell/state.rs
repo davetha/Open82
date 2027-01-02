@@ -512,6 +512,10 @@ pub const KEYBIND_LABELS: &[(&str, &str)] = &[
     ("chat", "In-Game Chat"),
     ("team_chat", "Team Chat"),
     ("binoculars", "Binoculars (Lost Features)"),
+    ("view_next", "View Next Car (Lost Features)"),
+    ("view_last", "View Last Car (Lost Features)"),
+    ("view_farther", "Chase View Farther (Lost Features)"),
+    ("view_nearer", "Chase View Nearer (Lost Features)"),
 ];
 
 pub fn get_keybind(kb: &KeyBindings, id: &str) -> KeyCode {
@@ -561,6 +565,10 @@ pub fn get_keybind(kb: &KeyBindings, id: &str) -> KeyCode {
         "chat" => kb.chat,
         "team_chat" => kb.team_chat,
         "binoculars" => kb.binoculars,
+        "view_next" => kb.view_next,
+        "view_last" => kb.view_last,
+        "view_farther" => kb.view_farther,
+        "view_nearer" => kb.view_nearer,
         _ => KeyCode::Unidentified(bevy::input::keyboard::NativeKeyCode::Unidentified),
     }
 }
@@ -612,6 +620,10 @@ fn assign_keybind_raw(kb: &mut KeyBindings, id: &str, code: KeyCode) {
         "chat" => kb.chat = code,
         "team_chat" => kb.team_chat = code,
         "binoculars" => kb.binoculars = code,
+        "view_next" => kb.view_next = code,
+        "view_last" => kb.view_last = code,
+        "view_farther" => kb.view_farther = code,
+        "view_nearer" => kb.view_nearer = code,
         _ => {}
     }
 }
@@ -681,6 +693,8 @@ pub struct TripSaveSlot {
     pub completed: Vec<String>,
     pub cash: u32,
     pub car: Option<TripCar>,
+    /// How each mission of this playthrough began, for replaying it. Empty inside a checkpoint.
+    pub checkpoints: Vec<TripSaveSlot>,
 }
 
 pub const LOADING_SETTLE_FRAMES: u8 = 20;
