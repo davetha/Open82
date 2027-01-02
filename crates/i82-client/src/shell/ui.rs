@@ -80,6 +80,8 @@ struct ShellChromeSprites {
     key_green_normal: Handle<Image>,
     key_green_hover: Handle<Image>,
     key_green_pressed: Handle<Image>,
+    /// The row of ten red lamps beside each volume, none to all lit.
+    lamps: Vec<Handle<Image>>,
 }
 
 impl ShellChromeSprites {
@@ -88,6 +90,9 @@ impl ShellChromeSprites {
         vfs: &dyn i82_vfs::VfsProvider,
         images: &mut Assets<Image>,
     ) -> Self {
+        let lamps = (0..=10)
+            .filter_map(|n| art.ensure(&format!("sopled{n:02}.rim"), vfs, images))
+            .collect();
         let mut triple = |norm: &str, hov: &str, prs: &str| {
             let n = art.ensure(norm, vfs, images).unwrap_or_default();
             let h = art.ensure(hov, vfs, images).unwrap_or_else(|| n.clone());
@@ -125,6 +130,7 @@ impl ShellChromeSprites {
             key_green_normal,
             key_green_hover,
             key_green_pressed,
+            lamps,
         }
     }
 }
@@ -5956,11 +5962,11 @@ fn render_options_screen(
                 TextColor(if hint.is_some() { C_AMBER } else { C_DIM }),
             ));
             let mus_pct = (audio_bank.map_or(0.30, |b| b.music_volume) * 100.0).round() as u32;
-            spawn_cycle_row(
+            spawn_volume_row(
                 commands,
                 body,
                 "MUSIC VOLUME",
-                &format!("{mus_pct}%"),
+                mus_pct,
                 ShellAction::OptionsCycleMusicVol(-10),
                 ShellAction::OptionsCycleMusicVol(10),
                 chrome,
@@ -6005,30 +6011,30 @@ fn render_options_screen(
                 ShellAction::OptionsToggleMute,
                 chrome,
             );
-            spawn_cycle_row(
+            spawn_volume_row(
                 commands,
                 body,
                 "SFX & ENGINE VOLUME",
-                &format!("{sfx_pct}%"),
+                sfx_pct,
                 ShellAction::OptionsCycleSfxVol(-10),
                 ShellAction::OptionsCycleSfxVol(10),
                 chrome,
             );
             let speech = audio_bank.map_or(0.65, |b| b.speech_volume);
-            spawn_cycle_row(
+            spawn_volume_row(
                 commands,
                 body,
                 "SPEECH VOLUME",
-                &format!("{}%", (speech * 100.0).round() as u32),
+                (speech * 100.0).round() as u32,
                 ShellAction::OptionsCycleSpeechVol(-10),
                 ShellAction::OptionsCycleSpeechVol(10),
                 chrome,
             );
-            spawn_cycle_row(
+            spawn_volume_row(
                 commands,
                 body,
                 "MUSIC VOLUME",
-                &format!("{mus_pct}%"),
+                mus_pct,
                 ShellAction::OptionsCycleMusicVol(-10),
                 ShellAction::OptionsCycleMusicVol(10),
                 chrome,
@@ -8908,6 +8914,33 @@ fn spawn_cycle_row(
     next: ShellAction,
     chrome: &ShellChromeSprites,
 ) {
+    spawn_setting_row(commands, parent, label, value, None, [prev, next], chrome);
+}
+
+fn spawn_volume_row(
+    commands: &mut Commands,
+    parent: Entity,
+    label: &str,
+    percent: u32,
+    prev: ShellAction,
+    next: ShellAction,
+    chrome: &ShellChromeSprites,
+) {
+    let lit = (percent as f32 / 10.0).round() as usize;
+    let lamps = chrome.lamps.get(lit).cloned();
+    let value = format!("{percent}%");
+    spawn_setting_row(commands, parent, label, &value, lamps, [prev, next], chrome);
+}
+
+fn spawn_setting_row(
+    commands: &mut Commands,
+    parent: Entity,
+    label: &str,
+    value: &str,
+    lamps: Option<Handle<Image>>,
+    [prev, next]: [ShellAction; 2],
+    chrome: &ShellChromeSprites,
+) {
     let row = commands
         .spawn((
             ChildOf(parent),
@@ -8944,6 +8977,18 @@ fn spawn_cycle_row(
         ))
         .id();
     spawn_small_btn(commands, ctrls, "<", prev, C_PHOSPHOR, chrome);
+    let value_width = if lamps.is_some() { 36.0 } else { 170.0 };
+    if let Some(image) = lamps {
+        commands.spawn((
+            ChildOf(ctrls),
+            ImageNode::new(image),
+            Node {
+                width: Val::Px(129.0),
+                height: Val::Px(15.0),
+                ..default()
+            },
+        ));
+    }
     commands.spawn((
         ChildOf(ctrls),
         Text::new(value.to_string()),
@@ -8953,7 +8998,7 @@ fn spawn_cycle_row(
         },
         TextColor(C_PHOSPHOR),
         Node {
-            min_width: Val::Px(170.0),
+            min_width: Val::Px(value_width),
             justify_content: JustifyContent::Center,
             ..default()
         },

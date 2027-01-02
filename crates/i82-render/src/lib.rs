@@ -35,6 +35,8 @@ use bevy::prelude::*;
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::model::ModelLod;
+
 #[derive(Debug, Error)]
 pub enum RenderError {
     #[error("VFS error: {0}")]
@@ -430,10 +432,99 @@ pub struct FirstPersonPedArm;
 #[derive(Component)]
 pub struct MountedWeapon;
 
+/// The gun in one of a car's weapon slots, with the time since its last shot.
 #[derive(Component, Debug, Clone, Copy)]
-pub struct VehicleWeaponTurret {
+pub struct MountedGun {
     pub slot_index: usize,
     pub base_rotation: Quat,
+    pub shots: Option<u32>,
+    pub since: f32,
+}
+
+impl MountedGun {
+    pub fn new(slot_index: usize, base_rotation: Quat) -> Self {
+        Self {
+            slot_index,
+            base_rotation,
+            shots: None,
+            since: f32::INFINITY,
+        }
+    }
+}
+
+/// A piece of such a gun that kicks back (0x101c208e) or turns on its stand (0x100894e7).
+#[derive(Component, Debug, Clone)]
+pub struct GunPart {
+    pub gun: Entity,
+    /// From the mount inwards: where each joint sits and how it moves on a shot.
+    joints: Vec<(Transform, Option<SbxAnimClip>)>,
+    /// The joint the gun turns about, if the piece turns at all.
+    pivot: Option<Vec3>,
+}
+
+impl GunPart {
+    pub(crate) fn new(
+        model: &i82_formats::sbx::SbxModel,
+        node: usize,
+        lod: ModelLod,
+        gun: Entity,
+    ) -> Option<Self> {
+        if !matches!(
+            lod,
+            ModelLod::WeaponTurret | ModelLod::WeaponTop | ModelLod::WeaponInternal
+        ) {
+            return None;
+        }
+        let parents = model.scene_graph_parents();
+        let mut joints = Vec::new();
+        let mut stand = None;
+        let mut next = Some(node);
+        while let Some(i) = next.filter(|_| joints.len() < model.nodes.len()) {
+            let here = &model.nodes[i];
+            if here.name.to_ascii_uppercase().ends_with("GN") {
+                stand = Some(model.world_transform(i).w_axis.truncate());
+            }
+            let base =
+                model::safe_transform_from_mat4(model::mat4_from_d3d_rows(&here.local_transform));
+            let clip = (model::sbx_clips(here, base).into_iter().next())
+                .filter(|c| c.positions.len() > 1 || c.rotations.len() > 1);
+            joints.push((base, clip));
+            next = parents[i].or(here.parent);
+        }
+        joints.reverse();
+        let turns = lod == ModelLod::WeaponTurret;
+        // A turret without such a joint turns as a whole; with one, the stand stays put.
+        let jointed = (model.nodes.iter()).any(|n| n.name.to_ascii_uppercase().ends_with("GN"));
+        let pivot = stand.or((!jointed).then_some(Vec3::ZERO)).filter(|_| turns);
+        (pivot.is_some() || joints.iter().any(|(_, clip)| clip.is_some())).then_some(Self {
+            gun,
+            joints,
+            pivot,
+        })
+    }
+
+    pub fn recoils(&self) -> bool {
+        self.joints.iter().any(|(_, clip)| clip.is_some())
+    }
+
+    /// Where the piece sits on its mount `since` seconds after a shot, turned by `turn`.
+    pub fn pose(&self, since: f32, turn: Quat) -> Transform {
+        let mut at = Mat4::IDENTITY;
+        for (base, clip) in &self.joints {
+            let local = clip.as_ref().map_or(*base, |clip| {
+                let length = model::sbx_clip_duration(clip).max(1e-3);
+                model::sample_sbx_clip_clamped(clip, since / length, *base)
+            });
+            at *= local.to_matrix();
+        }
+        if let Some(pivot) = self.pivot {
+            at = Mat4::from_translation(pivot)
+                * Mat4::from_quat(turn)
+                * Mat4::from_translation(-pivot)
+                * at;
+        }
+        model::safe_transform_from_mat4(at)
+    }
 }
 
 /// Root of a mortar SBX rig, parented to the firing vehicle.

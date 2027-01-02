@@ -90,6 +90,9 @@ pub struct BotPose {
     /// Seconds left on the newest MaGMA dart in this car.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub magnet: Option<f32>,
+    /// The same for the newest HaVIK and CHIP darts, 0 for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub darts: Option<[f32; 2]>,
     /// Sliding wheels (bits 0-3) and a car in the air (bit 4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wheels: Option<u8>,
@@ -165,6 +168,9 @@ pub struct ExtendedPeerState {
     /// Seconds left on the newest MaGMA dart in this car.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub magnet: Option<f32>,
+    /// The same for the newest HaVIK and CHIP darts, 0 for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub darts: Option<[f32; 2]>,
     /// Sliding wheels (bits 0-3) and a car in the air (bit 4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wheels: Option<u8>,
@@ -4893,6 +4899,7 @@ Vehicle_Data {
                 wheel_blown: 0,
                 seeking: None,
                 magnet: None,
+                darts: None,
                 wheels: None,
                 rpm: None,
                 walker: None,
@@ -6127,6 +6134,7 @@ Vehicle_Data {
                     wheel_blown: 0,
                     seeking: None,
                     magnet: None,
+                    darts: None,
                     wheels: None,
                     rpm: None,
                     walker: None,

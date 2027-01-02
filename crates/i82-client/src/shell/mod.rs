@@ -4087,6 +4087,7 @@ fn shell_net_and_art_poll_system(
                 "selected_weapon": sim.session.selected_weapon.min(255) as u8,
                 "seeking": sim.session.player_seeking(),
                 "magnet": sim.session.player_magnet(),
+                "darts": sim.session.player_darts(),
                 "wheels": player.wire_wheels(),
                 "regen": player.is_regenerating().then_some(true),
                 "touched": sim.session.touched(),
@@ -4603,6 +4604,7 @@ fn handle_ws_packet(
                     );
                     sim.session.set_remote_seeking(pid, json_seeking(p));
                     sim.session.set_remote_magnet(pid, json_f32(p, "magnet"));
+                    sim.session.set_remote_darts(pid, json_darts(p));
                     sim.session.set_remote_wheels(pid, json_wheels(p));
                     let regen = p.get("regen").and_then(|b| b.as_bool());
                     sim.session.set_remote_regen(pid, regen == Some(true));
@@ -4858,6 +4860,7 @@ fn apply_host_bots(
         session.set_remote_vehicle_visuals(bid, bsteer, bflags, bwb, foot.map_or(0, |w| w.anim));
         session.set_remote_seeking(bid, json_seeking(b));
         session.set_remote_magnet(bid, json_f32(b, "magnet"));
+        session.set_remote_darts(bid, json_darts(b));
         session.set_remote_wheels(bid, json_wheels(b));
         session.set_remote_rpm(bid, json_f32(b, "rpm"));
     }
@@ -4901,6 +4904,10 @@ fn json_wheels(v: &serde_json::Value) -> u8 {
 
 fn json_f32(v: &serde_json::Value, key: &str) -> Option<f32> {
     v.get(key)?.as_f64().map(|x| x as f32)
+}
+
+fn json_darts(state: &serde_json::Value) -> Option<[f32; 2]> {
+    serde_json::from_value(state.get("darts")?.clone()).ok()
 }
 
 fn json_seeking(state: &serde_json::Value) -> Option<i82_sim::Seeking> {

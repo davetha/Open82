@@ -584,6 +584,13 @@ impl VehiclePhysicsSpec {
                 .unwrap_or(Vec3::new(0.4, 0.1, -4.5)),
             _ => ped_door_local,
         };
+        // Both aircraft lack the node, and the bunker's place is inside their hull.
+        let no_door = sbx.is_some_and(|model| model.find_node("H_PED").is_none());
+        let ped_door_local = if locomotion == ChassisLocomotion::HoverAircraft && no_door {
+            Vec3::new(bbox_max.x + 1.0, 0.1, 0.0)
+        } else {
+            ped_door_local
+        };
         let weapon_hardpoints = sbx.map(extract_sbx_weapon_hardpoints).unwrap_or_default();
         if robot && sbx.is_none() {
             bbox_min = Vec3::new(-3.0, 0.0, -2.7);
@@ -1563,6 +1570,13 @@ impl VehicleState {
         }
     }
 
+    /// Whether this tyre slides. Of other players' cars only the sum is known, so their rear
+    /// tyres stand for it.
+    pub fn wheel_slides(&self, wheel: usize) -> bool {
+        self.wheel_skidding[wheel]
+            || (self.skidding && wheel >= 2 && self.wheel_skidding == [false; 4])
+    }
+
     fn update_tire_audio(&mut self, surface: Option<u8>) {
         // 0x10067d74..0x10067e40 tests the stored 3D speed after
         // pass two. Low speed suppresses the aggregate, not the latches.
@@ -2190,6 +2204,33 @@ impl VehicleState {
         self.threats.magma_beacon_timer = left;
         if let Some(field) = self.magma_fields.last_mut() {
             field.age = 8. - left;
+        }
+    }
+
+    /// Seconds left on the newest HaVIK and CHIP darts.
+    pub(crate) fn darts_left(&self) -> Option<[f32; 2]> {
+        let chip = self.chip_ages.iter().map(|age| 8. - age).fold(0., f32::max);
+        Some([self.threats.stall_timer.max(0.), chip]).filter(|l| *l != [0., 0.])
+    }
+
+    pub(crate) fn sync_darts(
+        &mut self,
+        [havik, chip]: [f32; 2],
+        events: &mut Vec<crate::SimEvent>,
+    ) {
+        use crate::weapons::WeaponClass::{KarpoonChip, KarpoonHavik};
+        let [own_havik, own_chip] = self.darts_left().unwrap_or_default();
+        let position = self.position;
+        if havik > own_havik + 0.75 {
+            self.attach_havik();
+            self.threats.stall_timer = havik;
+            let class = KarpoonHavik;
+            events.push(crate::SimEvent::KarpoonHit { class, position });
+        }
+        if chip > own_chip + 0.75 {
+            self.chip_ages.push(8. - chip);
+            let class = KarpoonChip;
+            events.push(crate::SimEvent::KarpoonHit { class, position });
         }
     }
 

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use crate::SimVehicleVisual;
 use bevy::prelude::*;
-use i82_render::{MountedWeapon, VehicleExteriorBody, VehicleWeaponTurret, VehicleWheel};
+use i82_render::{MountedGun, MountedWeapon, VehicleExteriorBody, VehicleWheel};
 
 use crate::{ActiveSim, FlyCamera, FlyingDebris};
 
@@ -158,7 +158,7 @@ pub fn throw_weapons(
             let side = car.rotation * Vec3::X * (rand(16) - 0.5) * 10.0;
             world
                 .entity_mut(part)
-                .remove::<(VehicleWeaponTurret, VehicleExteriorBody)>()
+                .remove::<(MountedGun, VehicleExteriorBody)>()
                 .insert((
                     at,
                     Visibility::Inherited,

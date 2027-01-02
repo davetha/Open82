@@ -844,8 +844,9 @@ impl ShotPuffs {
                 && car.spec.locomotion == i82_sim::vehicle::ChassisLocomotion::Wheeled
                 && car.position.distance(eye) < reach + 50.0;
             for i in 0..4 {
-                let skids = car.wheel_skidding[i] || (car.skidding && i >= 2);
-                let speed = car.velocity.length();
+                let skids = car.wheel_slides(i);
+                // 0x10067e8f: only the speed along the car counts.
+                let speed = car.velocity.dot(car.forward()).abs();
                 let speed = if skids { speed.max(13.0) } else { speed };
                 if !rolls || speed <= 6.0 || car.prev_wheel_comp[i] <= 0.0 {
                     last[i] = None;

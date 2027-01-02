@@ -219,12 +219,11 @@ use i82_render::{
     SbxEyeSocket, SbxUvAnim, SkyFollowCamera, StreetLampGlow, SwitchAnimNode, TrafficLightLens,
     TrafficLightVisual, VehicleCockpitVpit, VehicleExteriorBody, VehicleHeadlightProjector,
     VehicleLamp, VehicleMortar, VehiclePaintMesh, VehiclePaintSurface, VehiclePovHandgunRig,
-    VehicleRobotFoot, VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel,
-    VehicleWeaponTurret, VehicleWheel, WaterBlocks, WaterReflectionCamera, WaterReflectionTarget,
-    build_opaque_paint_image_from_rgba, compute_reflected_camera_transform,
-    create_water_reflection_target, decode_raw_rgba_for_paint, main_camera_render_layers,
-    raycast_bdy_paint_uv, spawn_water_reflection_camera, stamp_paint_damage_rgba,
-    water_surface_render_layers,
+    VehicleRobotFoot, VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel, VehicleWheel,
+    WaterBlocks, WaterReflectionCamera, WaterReflectionTarget, build_opaque_paint_image_from_rgba,
+    compute_reflected_camera_transform, create_water_reflection_target, decode_raw_rgba_for_paint,
+    main_camera_render_layers, raycast_bdy_paint_uv, spawn_water_reflection_camera,
+    stamp_paint_damage_rgba, water_surface_render_layers,
 };
 use i82_sim::modes::GameMode;
 use i82_sim::pedestrian::{ControlMode, HANDGUN_INTERVAL, ROLL_DURATION};
@@ -622,7 +621,7 @@ pub struct ActiveSim {
     pub match_end_yaw: f32,
     pub accumulator: f32,
     pub arena_root: Entity,
-    skid_tracks: HashMap<u32, SkidPair>,
+    skid_tracks: HashMap<(u32, usize), SkidStrip>,
     pub prev_vehicle_poses: HashMap<u32, (Vec3, Quat)>,
     pub prev_ped_pose: (Vec3, f32),
     pending_ped_input: i82_sim::pedestrian::PedestrianInput,
@@ -2553,77 +2552,73 @@ struct SkidRibbon {
 
 #[derive(Clone, Copy)]
 struct SkidSample {
-    centers: [Vec3; 2],
-    surfaces: [u8; 2],
+    center: Vec3,
+    surface: u8,
     half_width: Vec3,
-    distance: [f32; 2],
+    distance: f32,
 }
 
 impl SkidSample {
-    fn from_vehicle(
+    /// 0x100cc090: every tyre that slides on dry ground leaves a mark of its own.
+    fn from_wheel(
         v: &VehicleState,
+        wheel: usize,
         ground_at: impl Fn(Vec3) -> i82_sim::world::GroundContact,
     ) -> Option<Self> {
-        if !v.skidding
+        if !v.wheel_slides(wheel)
             || !v.grounded
             || v.destroyed
             || v.in_water
-            || v.speed_mps <= 3.0
-            || v.prev_wheel_comp[2] <= 0.0
-            || v.prev_wheel_comp[3] <= 0.0
+            || v.prev_wheel_comp[wheel] <= 0.0
         {
             return None;
         }
-        let contacts = [2, 3].map(|i| {
-            let mount = v.spec.wheel_offsets[i];
-            let probe = v.position + v.rotation * mount.with_y(v.wheel_travel[i]);
-            let ground = ground_at(probe);
-            // Above the crossings, which are lifted 5 cm, and below oil and fire.
-            (probe.with_y(ground.height + 0.07), ground.surface_index)
-        });
+        let mount = v.spec.wheel_offsets[wheel];
+        let probe = v.position + v.rotation * mount.with_y(v.wheel_travel[wheel]);
+        let ground = ground_at(probe);
         // Align the tread across travel even when the chassis is sliding sideways.
         let lateral = v.velocity.cross(Vec3::Y).normalize_or(v.right());
         Some(Self {
-            centers: contacts.map(|(position, _)| position),
-            surfaces: contacts.map(|(_, surface)| surface),
-            half_width: lateral * 0.21,
-            distance: [0.0; 2],
+            // Above the crossings, which are lifted 5 cm, and below oil and fire.
+            center: probe.with_y(ground.height + 0.07),
+            surface: ground.surface_index,
+            half_width: lateral * 0.2,
+            distance: 0.0,
         })
     }
 }
 
 #[derive(Default)]
-struct SkidPair {
+struct SkidStrip {
     samples: Vec<SkidSample>,
-    meshes: Option<[Handle<Mesh>; 2]>,
+    mesh: Option<Handle<Mesh>>,
     born: f32,
 }
 
-impl SkidPair {
-    /// Returns true when the pair has new geometry to upload.
+impl SkidStrip {
+    /// Returns true when the strip has new geometry to upload.
     fn push(&mut self, mut sample: SkidSample, now: f32) -> bool {
         if let Some(&last) = self.samples.last() {
-            let travel = [0, 1].map(|i| sample.centers[i].distance(last.centers[i]));
-            let step = travel[0].max(travel[1]);
-            if sample.surfaces != last.surfaces || step > 5.0 || now - self.born >= SKID_LIFETIME {
+            let step = (sample.center - last.center).with_y(0.0).length();
+            if sample.surface != last.surface || step > 5.0 || now - self.born >= SKID_LIFETIME {
                 // A new surface or a position correction must not bridge the gap.
                 self.samples.clear();
-                self.meshes = None;
+                self.mesh = None;
             } else {
-                if step < 0.25 {
+                if step < 0.4 {
                     return false;
                 }
                 if self.samples.len() == SKID_SEGMENTS + 1 {
                     // Preserve the exact seam (including texture phase) across strips.
                     self.samples.clear();
                     self.samples.push(last);
-                    self.meshes = None;
+                    self.mesh = None;
                     self.born = now;
                 }
                 if sample.half_width.dot(last.half_width) < 0.0 {
                     sample.half_width = -sample.half_width;
                 }
-                sample.distance = [0, 1].map(|i| last.distance[i] + travel[i]);
+                sample.distance = last.distance + step;
             }
         }
         if self.samples.is_empty() {
@@ -2633,16 +2628,16 @@ impl SkidPair {
         self.samples.len() > 1
     }
 
-    fn mesh(&self, wheel: usize) -> Mesh {
+    fn mesh(&self) -> Mesh {
         let count = self.samples.len();
         let mut positions = Vec::with_capacity(count * 2);
         let mut uvs = Vec::with_capacity(count * 2);
         let mut indices = Vec::with_capacity((count - 1) * 6);
         for (i, sample) in self.samples.iter().enumerate() {
-            let center = sample.centers[wheel];
+            let center = sample.center;
             positions.push((center - sample.half_width).to_array());
             positions.push((center + sample.half_width).to_array());
-            let v = sample.distance[wheel] / 1.45;
+            let v = sample.distance / 1.45;
             uvs.extend([[0.0, v], [1.0, v]]);
             if i > 0 {
                 let a = (2 * i - 2) as u16;
@@ -2671,34 +2666,32 @@ impl ActiveSim {
     ) {
         let sim = &self.session;
         self.skid_tracks
-            .retain(|id, _| sim.vehicles.iter().any(|v| v.id == *id));
-        for vehicle in &sim.vehicles {
-            let Some(sample) = SkidSample::from_vehicle(vehicle, |p| sim.world.sample_ground(p))
+            .retain(|(id, _), _| sim.vehicles.iter().any(|v| v.id == *id));
+        for (vehicle, wheel) in (sim.vehicles.iter()).flat_map(|v| (0..4).map(move |i| (v, i))) {
+            let key = (vehicle.id, wheel);
+            let Some(sample) =
+                SkidSample::from_wheel(vehicle, wheel, |p| sim.world.sample_ground(p))
             else {
-                self.skid_tracks.remove(&vehicle.id);
+                self.skid_tracks.remove(&key);
                 continue;
             };
-            let pair = self.skid_tracks.entry(vehicle.id).or_default();
-            if !pair.push(sample, now) {
+            let strip = self.skid_tracks.entry(key).or_default();
+            if !strip.push(sample, now) {
                 continue;
             }
-            if let Some(handles) = &pair.meshes {
-                for (wheel, handle) in handles.iter().enumerate() {
-                    if let Some(mut mesh) = meshes.get_mut(handle) {
-                        *mesh = pair.mesh(wheel);
-                    }
+            if let Some(handle) = &strip.mesh {
+                if let Some(mut mesh) = meshes.get_mut(handle) {
+                    *mesh = strip.mesh();
                 }
             } else {
-                pair.meshes = Some([0, 1].map(|wheel| {
-                    let handle = meshes.add(pair.mesh(wheel));
-                    commands.spawn((
-                        SkidRibbon { born: pair.born },
-                        Mesh3d(handle.clone()),
-                        MeshMaterial3d(material.clone()),
-                        ChildOf(self.arena_root),
-                    ));
-                    handle
-                }));
+                let handle = meshes.add(strip.mesh());
+                commands.spawn((
+                    SkidRibbon { born: strip.born },
+                    Mesh3d(handle.clone()),
+                    MeshMaterial3d(material.clone()),
+                    ChildOf(self.arena_root),
+                ));
+                strip.mesh = Some(handle);
             }
         }
     }
@@ -6308,6 +6301,9 @@ pub fn step_simulation_system(
                             let mut guns = slots.iter().filter(|s| s.class == *class);
                             guns.next().is_some_and(|s| s.turreted) && guns.all(|s| s.turreted)
                         });
+                    // The round may have hit already, so ask the gun (0x101c0e3c).
+                    let fast = (session.gun_near(*vehicle_id, *class, *position))
+                        .is_some_and(|gun| gun.bullet_velocity > 200.0);
                     if *class == WeaponClass::SpecialSuccler {
                         puffs::jump_jets(&mut commands, *vehicle_id);
                     }
@@ -6330,10 +6326,6 @@ pub fn step_simulation_system(
                             // 30 degrees up. Light, heavy and cannon are puffs 0x11, 0x12 and 0x13.
                             let local_eject = Quat::from_rotation_z(30f32.to_radians())
                                 * Vec3::new(5.0 + s1 * 0.8, s2 * 0.6, s1 * s2 * 0.4);
-                            let fast = projectile_id.is_some_and(|id| {
-                                let mut shots = sim_res.session.projectiles.iter();
-                                shots.any(|p| p.id == id && p.max_speed > 200.0)
-                            });
                             // How far the `_POE` node lies behind the muzzle, longer guns outside.
                             let (size, back) = match class {
                                 WeaponClass::Cannon => (0.30, 1.9),
@@ -11875,7 +11867,11 @@ pub fn step_vfx_and_extras_system(
         ),
     >,
     mut turret_q: Query<
-        (&ChildOf, &VehicleWeaponTurret, &mut Transform),
+        (Entity, &ChildOf, &mut i82_render::MountedGun),
+        (Without<ParticleVfx>, Without<ScorchDecalVfx>),
+    >,
+    mut gun_part_q: Query<
+        (&i82_render::GunPart, &mut Transform),
         (Without<ParticleVfx>, Without<ScorchDecalVfx>),
     >,
     veh_vis_q: Query<(Entity, &SimVehicleVisual)>,
@@ -12102,19 +12098,38 @@ pub fn step_vfx_and_extras_system(
         }
     }
 
-    // Retail T-1: rotate every vehicle's 3D turret visual from its slewed sim Yaw_Rate/Pitch_Rate angles
-    for (parent, turret, mut tf) in &mut turret_q {
-        if let Some((_, vis)) = veh_vis_q.iter().find(|(e, _)| *e == parent.parent())
-            && let Some(vi) = sim.vehicles.iter().position(|v| v.id == vis.vehicle_id)
-            && let Some(slot) = sim
-                .vehicle_weapons
-                .get(vi)
-                .and_then(|slots| slots.get(turret.slot_index))
-            && slot.turreted
+    // Retail T-1: turrets follow their slewed yaw and pitch, and every shot starts the gun's own
+    // animation again.
+    let mut posed: HashMap<Entity, (f32, Quat)> = HashMap::new();
+    for (gun_entity, parent, mut gun) in &mut turret_q {
+        let Some(slot) = (veh_vis_q.get(parent.parent()).ok())
+            .and_then(|(_, vis)| sim.vehicles.iter().position(|v| v.id == vis.vehicle_id))
+            .and_then(|i| sim.vehicle_weapons.get(i)?.get(gun.slot_index))
+        else {
+            continue;
+        };
+        gun.since += dt;
+        if gun
+            .shots
+            .replace(slot.shots)
+            .is_some_and(|n| n != slot.shots)
         {
-            tf.rotation = Quat::from_rotation_y(slot.turret_yaw)
-                * Quat::from_rotation_x(-slot.turret_pitch)
-                * turret.base_rotation;
+            gun.since = 0.0;
+        }
+        let turn = if slot.turreted {
+            let turn =
+                Quat::from_rotation_y(slot.turret_yaw) * Quat::from_rotation_x(-slot.turret_pitch);
+            gun.base_rotation.inverse() * turn * gun.base_rotation
+        } else {
+            Quat::IDENTITY
+        };
+        if slot.turreted || gun.since < 10.0 {
+            posed.insert(gun_entity, (gun.since, turn));
+        }
+    }
+    for (part, mut tf) in &mut gun_part_q {
+        if let Some(&(since, turn)) = posed.get(&part.gun) {
+            tf.set_if_neq(part.pose(since, turn));
         }
     }
 
@@ -12349,6 +12364,13 @@ pub fn sync_remote_pedestrians_system(
                 .lerp(rp.position, (14.0 * dt).clamp(0.15, 1.0));
             let swings = rp.anim == i82_sim::PedAnimState::Punch as u8;
             let facing = Quat::from_rotation_y(rp.yaw + if swings { punch_turn(0.5) } else { 0. });
+            // A body on a hillside lies along the slope.
+            let facing = if dead {
+                let up = sim.world.sample_ground(rp.position).normal;
+                Quat::from_rotation_arc(Vec3::Y, up) * facing
+            } else {
+                facing
+            };
             tf.rotation = tf.rotation.slerp(facing, (14.0 * dt).clamp(0.15, 1.0));
             seen_rpeds.insert(rp.peer_id, ent);
         } else {
@@ -18374,33 +18396,31 @@ mod tests {
 
     fn skid_sample(z: f32) -> SkidSample {
         SkidSample {
-            centers: [Vec3::new(0.8, 0.05, z), Vec3::new(-0.8, 0.05, z)],
-            surfaces: [1, 1],
-            half_width: Vec3::NEG_X * 0.21,
-            distance: [0.0; 2],
+            center: Vec3::new(0.8, 0.05, z),
+            surface: 1,
+            half_width: Vec3::NEG_X * 0.2,
+            distance: 0.0,
         }
     }
 
     #[test]
     fn skid_ribbons_share_edges_and_roll_over_at_32_segments() {
-        let mut pair = SkidPair::default();
-        assert!(!pair.push(skid_sample(0.0), 0.0));
+        let mut strip = SkidStrip::default();
+        assert!(!strip.push(skid_sample(0.0), 0.0));
         for i in 1..=32 {
-            assert!(pair.push(skid_sample(i as f32), 1.0));
+            assert!(strip.push(skid_sample(i as f32), 1.0));
         }
-        for wheel in 0..2 {
-            let mesh = pair.mesh(wheel);
-            assert_eq!(mesh.count_vertices(), 66);
-            let indices: Vec<_> = mesh.indices().unwrap().iter().collect();
-            assert_eq!(indices.len(), 192);
-            for (i, quad) in indices.as_chunks::<6>().0.iter().enumerate() {
-                let a = i * 2;
-                assert_eq!(*quad, [a, a + 1, a + 2, a + 2, a + 1, a + 3]);
-            }
+        let mesh = strip.mesh();
+        assert_eq!(mesh.count_vertices(), 66);
+        let indices: Vec<_> = mesh.indices().unwrap().iter().collect();
+        assert_eq!(indices.len(), 192);
+        for (i, quad) in indices.as_chunks::<6>().0.iter().enumerate() {
+            let a = i * 2;
+            assert_eq!(*quad, [a, a + 1, a + 2, a + 2, a + 1, a + 3]);
         }
-        let full = pair.mesh(0);
-        assert!(pair.push(skid_sample(33.0), 2.0));
-        let next = pair.mesh(0);
+        let full = strip.mesh();
+        assert!(strip.push(skid_sample(33.0), 2.0));
+        let next = strip.mesh();
         assert_eq!(next.count_vertices(), 4);
         assert_eq!(next.indices().unwrap().len(), 6);
         let positions = |mesh: &Mesh| match mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap() {
@@ -18408,7 +18428,7 @@ mod tests {
             _ => panic!("expected 3D skid vertices"),
         };
         assert_eq!(positions(&full)[64..], positions(&next)[..2]);
-        assert_eq!(pair.samples[0].distance, [32.0; 2]);
+        assert_eq!(strip.samples[0].distance, 32.0);
     }
 
     #[test]
@@ -18429,38 +18449,44 @@ mod tests {
         };
         car.speed_mps = 20.0;
         car.skidding = true;
-        let contact = SkidSample::from_vehicle(&car, ground).unwrap();
-        assert_eq!(contact.centers[0].y, 4.07);
+        let marks = |car: &VehicleState| {
+            [0, 1, 2, 3].map(|w| SkidSample::from_wheel(car, w, ground).is_some())
+        };
+        // Of a car from the net only the sum is known.
+        assert_eq!(marks(&car), [false, false, true, true]);
+        let contact = SkidSample::from_wheel(&car, 2, ground).unwrap();
+        assert_eq!(contact.center.y, 4.07);
+        // One front tyre alone marks the road where it is.
         car.skidding = false;
-        assert!(SkidSample::from_vehicle(&car, ground).is_none());
-        car.skidding = true;
+        car.wheel_skidding = [true, false, false, false];
+        assert_eq!(marks(&car), [true, false, false, false]);
         car.grounded = false;
-        assert!(SkidSample::from_vehicle(&car, ground).is_none());
+        assert_eq!(marks(&car), [false; 4]);
         car.grounded = true;
-        car.prev_wheel_comp[2] = 0.0;
-        assert!(SkidSample::from_vehicle(&car, ground).is_none());
+        car.prev_wheel_comp[0] = 0.0;
+        assert_eq!(marks(&car), [false; 4]);
 
-        let mut pair = SkidPair::default();
-        assert!(!pair.push(skid_sample(0.0), 0.0));
-        assert!(pair.push(skid_sample(1.0), 0.1));
-        assert!(!pair.push(
+        let mut strip = SkidStrip::default();
+        assert!(!strip.push(skid_sample(0.0), 0.0));
+        assert!(strip.push(skid_sample(1.0), 0.1));
+        assert!(!strip.push(
             SkidSample {
-                surfaces: [1, 2],
+                surface: 2,
                 ..skid_sample(2.0)
             },
             0.2
         ));
-        assert_eq!(pair.samples.len(), 1);
-        assert_eq!(pair.samples[0].distance, [0.0; 2]);
+        assert_eq!(strip.samples.len(), 1);
+        assert_eq!(strip.samples[0].distance, 0.0);
     }
 
     #[test]
     fn skid_ribbon_fades_then_despawns_at_ten_seconds() {
-        let mut pair = SkidPair::default();
-        pair.push(skid_sample(0.0), 0.0);
-        pair.push(skid_sample(1.0), 0.1);
+        let mut strip = SkidStrip::default();
+        strip.push(skid_sample(0.0), 0.0);
+        strip.push(skid_sample(1.0), 0.1);
         let mut meshes = Assets::<Mesh>::default();
-        let handle = meshes.add(pair.mesh(0));
+        let handle = meshes.add(strip.mesh());
         let mut app = App::new();
         app.insert_resource(meshes)
             .insert_resource(Time::<()>::default())
@@ -18486,8 +18512,8 @@ mod tests {
                 assert!(colors.iter().all(|color| color[3] == alpha));
             }
         }
-        assert!(!pair.push(skid_sample(2.0), 10.0));
-        assert_eq!(pair.samples.len(), 1);
+        assert!(!strip.push(skid_sample(2.0), 10.0));
+        assert_eq!(strip.samples.len(), 1);
     }
 
     #[test]

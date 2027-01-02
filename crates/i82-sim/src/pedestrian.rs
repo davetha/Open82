@@ -321,6 +321,8 @@ const TOUCH_HEIGHT: f32 = 0.904;
 
 // 0x1007b1e0..0x1007b295 plays the last part of each side's clip.
 // One update starts recoil and another returns the arm to ready.
+pub(crate) const ARM_OUT: f32 = 0.666_667 - 0.0001;
+
 pub(crate) fn window_interval(yaw: f32, dt: f32) -> f32 {
     let end = if yaw < 0. { 0.966_667 } else { 1. };
     end - 0.666_667 - 0.0001 + 2. * dt
@@ -1017,6 +1019,9 @@ impl PedestrianState {
             let deadly = if closing > 10. { 2000. } else { 0. };
             let top = self.fall_origin.unwrap_or(self.position.y);
             self.fall_origin = Some(top.max(self.position.y + deadly));
+        } else if moving {
+            // A slower one pushes him along (0x10095d07).
+            self.velocity = n * throw;
         }
         self.grounded &= self.velocity.y <= 0.;
         car.velocity -= n * (impulse * inv_car);

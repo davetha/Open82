@@ -680,3 +680,21 @@ fn wave337_race_gates_stay_out_of_the_pit() {
         assert!(gate.y > 40. && ground.normal.y > 0.97, "{gate}");
     }
 }
+
+/// A car at walking pace pushes a walker ahead of it; only a faster one throws (0x10095d07).
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave338_a_slow_car_pushes_a_walker_along() {
+    use crate::pedestrian::PedestrianState;
+    let mut sim = crate::tests::load_test_session_mode("m10", GameMode::KillFest, false).unwrap();
+    let mut car = sim.vehicles.remove(0);
+    (car.occupied, car.rotation) = (true, Quat::IDENTITY);
+    car.velocity = Vec3::Z * 1.25;
+    let mut ped = PedestrianState {
+        position: car.position + Vec3::new(0., -0.6, car.spec.bbox_max.z + 0.1),
+        ..Default::default()
+    };
+    ped.car_impact(&mut car);
+    let pushed = ped.velocity.length();
+    assert!((3.3..3.7).contains(&pushed) && ped.grounded, "{pushed}");
+}

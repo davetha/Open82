@@ -39,6 +39,9 @@ pub struct WeaponDef {
     /// in when the model is at hand.
     #[serde(default)]
     pub firing_points: [Option<[f32; 3]>; 3],
+    /// The joint its turret turns about, filled in with them.
+    #[serde(default)]
+    pub turret_pivot: [f32; 3],
     pub armor_points: Option<u32>,
     pub yaw_rate: Option<f32>,
     pub pitch_rate: Option<f32>,

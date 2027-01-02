@@ -1278,7 +1278,7 @@ fn sync_compact_hud_scale_system(
     };
     // Four in a row as in 1999, or two by two on an upright screen.
     let (width, wrap) = if win.height() > win.width() {
-        (Val::Px(96.0), FlexWrap::Wrap)
+        (Val::Px(100.0), FlexWrap::Wrap)
     } else {
         (Val::Auto, FlexWrap::NoWrap)
     };
@@ -1317,10 +1317,11 @@ enum MirrorHud {
     Scoreboard,
 }
 
-type MirrorHudLayoutKey = (Option<[i32; 4]>, bool, bool);
+type MirrorHudLayoutKey = (Option<[i32; 4]>, bool, bool, bool);
 
 fn sync_mirror_hud(
     cameras: Query<&Camera, With<RearViewMirrorCamera>>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     ui_scale: Option<Res<UiScale>>,
     state: Option<Res<HudState>>,
     mut last_key: Local<Option<MirrorHudLayoutKey>>,
@@ -1340,6 +1341,7 @@ fn sync_mirror_hud(
             min: r.min / scale,
             max: r.max / scale,
         });
+    let upright = windows.single().is_ok_and(|w| w.height() > w.width());
     let key: MirrorHudLayoutKey = (
         rect.map(|r| {
             [
@@ -1351,6 +1353,7 @@ fn sync_mirror_hud(
         }),
         show_map,
         in_interior_cockpit,
+        upright,
     );
     if *last_key == Some(key) {
         return;
@@ -1381,13 +1384,20 @@ fn sync_mirror_hud(
                     Val::Percent(82.0)
                 } else if in_interior_cockpit {
                     Val::Percent(34.0)
+                } else if upright {
+                    // Below the weapons, which fill the width of a phone.
+                    Val::Px(below.max(215.0))
                 } else {
                     Val::Px(below.max(10.0))
                 };
                 node.left = Val::Percent(26.0);
                 node.right = Val::Percent(26.0);
             }
-            MirrorHud::Scoreboard => node.top = Val::Px((below + 54.0).max(154.0)),
+            MirrorHud::Scoreboard => {
+                // Upright it starts below the messages.
+                let top: f32 = if upright { 245.0 } else { 154.0 };
+                node.top = Val::Px((below + 54.0).max(top));
+            }
             MirrorHud::Shields => {
                 node.max_width = rect.map_or(Val::Auto, |_| Val::Percent(14.0));
                 node.flex_wrap = if rect.is_some() {
@@ -3819,8 +3829,12 @@ fn sync_retail_bitmap_hud_system(
         let (w, h) = (win.width() / ui, win.height() / ui);
         scoreboard_boost(boost, w, h, scoreboard_lines.len())
     });
+    let narrow = windows.single().is_ok_and(|w| w.height() > w.width());
+    // What the frame leaves for a line on an upright phone.
+    let line_room = (windows.single().ok().filter(|_| narrow))
+        .map_or(f32::INFINITY, |win| win.width() / ui * 0.94 - 32.0);
     for mut node in &mut board_q {
-        let side = Val::Percent(if board > 1.05 { 3.0 } else { 14.0 });
+        let side = Val::Percent(if board > 1.05 || narrow { 3.0 } else { 14.0 });
         set_left(&mut node, side);
         if node.right != side {
             node.right = side;
@@ -3932,6 +3946,11 @@ fn sync_retail_bitmap_hud_system(
         if font_ready && let Some((handle, w, h)) = get_or_rasterize(raw, is_tabular) {
             set_image_handle(&mut img_node, &handle);
             set_image_color(&mut img_node, tint);
+            let scale = if matches!(kind, HudBitmapBanner::ScoreboardLine(_)) {
+                scale.min(line_room / w)
+            } else {
+                scale
+            };
             set_width(&mut node, Val::Px(w * scale));
             set_height(&mut node, Val::Px(h * scale));
             set_display(&mut node, Display::Flex);
@@ -6119,6 +6138,8 @@ mod tests {
         let mut snap = test_hud_snapshot();
         snap.weapons.push(i82_sim::weapons::WeaponSlot {
             barrel: None,
+            pivot: [0.0; 3],
+            shots: 0,
             id: "glmg".to_string(),
             display_name: "Light MG".to_string(),
             mount: "Front".to_string(),
@@ -6141,6 +6162,8 @@ mod tests {
         });
         snap.weapons.push(i82_sim::weapons::WeaponSlot {
             barrel: None,
+            pivot: [0.0; 3],
+            shots: 0,
             id: "gmgtr".to_string(),
             display_name: "Turret MG".to_string(),
             mount: "Top".to_string(),
@@ -7717,6 +7740,8 @@ mod tests {
         snap.equipped_shields = vec![(0, 0.5)];
         snap.weapons.push(i82_sim::weapons::WeaponSlot {
             barrel: None,
+            pivot: [0.0; 3],
+            shots: 0,
             id: "glmg".to_string(),
             display_name: "Light MG".to_string(),
             mount: "Front".to_string(),
@@ -7739,6 +7764,8 @@ mod tests {
         });
         snap.weapons.push(i82_sim::weapons::WeaponSlot {
             barrel: None,
+            pivot: [0.0; 3],
+            shots: 0,
             id: "dmines".to_string(),
             display_name: "Mines".to_string(),
             mount: "Rear".to_string(),

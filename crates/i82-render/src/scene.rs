@@ -1333,6 +1333,41 @@ mod tests {
 
     #[test]
     #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn a_cannon_kicks_back_and_its_turret_turns_on_a_fixed_stand() {
+        use crate::GunPart;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let model = SbxModel::parse(&vfs.read_bytes("gccannon.sbx").unwrap()).unwrap();
+        let (ahead, aside) = (Quat::IDENTITY, Quat::from_rotation_y(1.2));
+        let (mut kicks, mut stands, mut turns) = (0, 0, 0);
+        for lod in [ModelLod::WeaponInternal, ModelLod::WeaponTurret] {
+            for i in 0..model.nodes.len() {
+                if !crate::model::should_render_node(&model, i, lod) {
+                    continue;
+                }
+                let at = model.world_transform(i).w_axis.truncate();
+                let Some(part) = GunPart::new(&model, i, lod, Entity::PLACEHOLDER) else {
+                    stands += usize::from(lod == ModelLod::WeaponTurret);
+                    continue;
+                };
+                let rest = part.pose(f32::INFINITY, ahead);
+                assert!(rest.translation.distance(at) < 0.02, "{rest:?} {at}");
+                let shot = part.pose(0.133, ahead);
+                kicks += usize::from(shot.translation.z < at.z - 0.25);
+                turns += usize::from(part.pose(f32::INFINITY, aside).rotation != rest.rotation);
+            }
+        }
+        assert!(
+            kicks >= 2 && stands >= 1 && turns >= 1,
+            "{kicks} {stands} {turns}"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn spawn_arena_m10_and_m01_headless() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {

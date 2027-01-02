@@ -490,6 +490,9 @@ pub struct MpBotPose<'a> {
     /// Seconds left on the newest MaGMA dart in this car.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub magnet: Option<f32>,
+    /// The same for the newest HaVIK and CHIP darts, 0 for none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub darts: Option<[f32; 2]>,
     /// See `VehicleState::wire_wheels`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wheels: Option<u8>,
@@ -575,6 +578,8 @@ pub struct SimSession {
     remote_seeking: std::collections::HashMap<u32, Seeking>,
     /// Flame throwers other players hold down: car, mount, time left without news.
     remote_flames: Vec<(u32, usize, f32)>,
+    /// The side the driver's arm is out on and for how long it has been coming.
+    window_arm: (f32, f32),
     pub remote_pedestrians: Vec<RemotePedestrian>,
     pub(crate) bots_on_foot: Vec<bots_on_foot::BotOnFoot>,
     pub bots_enabled: bool,
@@ -1438,6 +1443,7 @@ impl SimSession {
             remote_ped_targets: Default::default(),
             remote_seeking: Default::default(),
             remote_flames: Vec::new(),
+            window_arm: (0.0, 0.0),
             remote_pedestrians: Vec::new(),
             bots_on_foot: Vec::new(),
             bots_enabled,
@@ -2281,6 +2287,7 @@ impl SimSession {
                 .fold(0, |mask, (i, &blown)| mask | (u8::from(blown) << i)),
             seeking: seeking(v.bot_lock_target, v.bot_seeker, v.bot_lock_progress),
             magnet: Some(v.threats.magma_beacon_timer).filter(|t| *t > 0.),
+            darts: v.darts_left(),
             wheels: v.wire_wheels(),
             rpm: v.rpm.round().clamp(0., 9999.),
             walker: self
@@ -2377,6 +2384,23 @@ impl SimSession {
     pub fn player_magnet(&self) -> Option<f32> {
         let car = &self.vehicles[self.player_vehicle_index()?];
         Some(car.threats.magma_beacon_timer).filter(|t| *t > 0.)
+    }
+
+    pub fn player_darts(&self) -> Option<[f32; 2]> {
+        self.vehicles[self.player_vehicle_index()?].darts_left()
+    }
+
+    /// The other darts stall an engine and gas a driver (0x100c12b8, 0x100c1696). Who was not
+    /// there for the shot sees and hears them from now on.
+    pub fn set_remote_darts(&mut self, vehicle_id: u32, left: Option<[f32; 2]>) {
+        let Some(left) = left.filter(|l| l.iter().all(|t| (0. ..=8.).contains(t))) else {
+            return;
+        };
+        if self.remote_vehicle_ids.contains(&vehicle_id)
+            && let Some(car) = self.vehicles.iter_mut().find(|v| v.id == vehicle_id)
+        {
+            car.sync_darts(left, &mut self.events);
+        }
     }
 
     /// A car being replaced on a pad is out of play, and drops a trout or the bomb.
@@ -3397,6 +3421,31 @@ impl SimSession {
     }
 
     /// 0x1007b56e, 0x1009b259: a handgun round gets the same help as the guns of a car.
+    /// The gun of a car that fired a shot seen at `at`.
+    pub fn gun_near(&self, vehicle: u32, class: WeaponClass, at: Vec3) -> Option<&WeaponSlot> {
+        let i = self.vehicles.iter().position(|v| v.id == vehicle)?;
+        let slots = self.vehicle_weapons.get(i)?;
+        slots.get(weapons::gun_near(&self.vehicles[i], slots, class, at)?)
+    }
+
+    /// 0x1007afa0: the driver's arm takes two thirds of a second to come out of the window, and
+    /// as long to go back in, before the pistol can fire.
+    fn reach_out(&mut self, side: Option<f32>, dt: f32) -> bool {
+        let (out, reach) = &mut self.window_arm;
+        match side.map(f32::signum) {
+            Some(side) if side == *out || *reach <= 0.0 => {
+                let ready = side == *out && *reach >= pedestrian::ARM_OUT;
+                *out = side;
+                *reach = (*reach + dt).min(pedestrian::ARM_OUT);
+                ready
+            }
+            _ => {
+                *reach = (*reach - dt).max(0.0);
+                false
+            }
+        }
+    }
+
     fn handgun_aim(&self, origin: Vec3, dir: Vec3, up: Vec3, owner: u32) -> Vec3 {
         let points = self.aim_points();
         weapons::assisted_aim(
@@ -3597,6 +3646,14 @@ impl SimSession {
         // and launch mode without firing a second time or drawing gun RNG.
         // Slug also covers the handgun, so leave unidentified shots alone.
         let owner = self.vehicles.iter().position(|v| v.id == owner_vehicle_id);
+        if let Some(i) = owner.filter(|_| !sound.starts_with("h45")) {
+            // The gun nearest to where the shot started is the one that kicks.
+            let slots = self.vehicle_weapons.get(i).map_or(&[][..], Vec::as_slice);
+            if let Some(slot) = weapons::gun_near(&self.vehicles[i], slots, class, origin) {
+                let slot = &mut self.vehicle_weapons[i][slot];
+                slot.shots = slot.shots.wrapping_add(1);
+            }
+        }
         let mut flight = weapons::FlightState::default();
         let mut remaining_life = match class {
             WeaponClass::OrbitalUplink => weapons::LARS_DELAY,
@@ -5355,7 +5412,8 @@ impl SimSession {
 
             // Retail manual W-5 + R5: .45 Handgun carries pv.id so MP damage works while from_handgun keeps headshot ejection
             self.pedestrian.handgun_cooldown = (self.pedestrian.handgun_cooldown - dt).max(0.0);
-            if (cmd.fire_in_car_handgun || (cmd.vehicle.fire && side_view))
+            let arm_out = self.reach_out(side_view.then_some(cmd.in_car_handgun_yaw), dt);
+            if (cmd.fire_in_car_handgun || (cmd.vehicle.fire && side_view && arm_out))
                 && self.pedestrian.handgun_cooldown <= 0.0
                 && !self.vehicles[pidx].destroyed
             {
@@ -9872,6 +9930,19 @@ mod tests {
             probe.step(FIXED_DT, &PlayerCommand::default());
         }
         assert_eq!(magnet(&probe).0, 0);
+
+        // The other two darts as well, each once.
+        let darts = |s: &SimSession| {
+            let car = s.vehicles.iter().find(|v| v.id == 101).unwrap();
+            (car.havik_count(), car.chip_ages.len())
+        };
+        for left in [[6., 0.], [6.2, 7.], [5.9, 7.1], [f32::NAN, 8.], [9., 0.]] {
+            probe.set_remote_darts(101, Some(left));
+        }
+        assert_eq!(darts(&probe), (1, 1));
+        let heard = probe.events.iter();
+        let heard = heard.filter(|e| matches!(e, SimEvent::KarpoonHit { .. }));
+        assert_eq!(heard.count(), 2);
 
         // So does a slide or a jump, which the owner's machine works out.
         for bits in [0b01100, 0b10000, 0] {
@@ -15488,6 +15559,8 @@ Springs = 0
             recharge_accum: 0.0,
             firing_sound: String::new(),
             barrel: None,
+            pivot: [0.0; 3],
+            shots: 0,
         };
         let mut wpns = vec![
             mk(WeaponClass::Slug, "Front"),

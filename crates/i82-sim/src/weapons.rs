@@ -332,6 +332,29 @@ pub struct WeaponSlot {
     /// The end of the barrel, from the mount, before the turret turns.
     #[serde(default)]
     pub barrel: Option<[f32; 3]>,
+    /// The joint a turret turns about, from the mount.
+    #[serde(default)]
+    pub pivot: [f32; 3],
+    /// Shots so far, for the kick of the gun.
+    #[serde(skip)]
+    pub shots: u32,
+}
+
+/// The slot of this class whose mount is closest to a shot's origin.
+pub(crate) fn gun_near(
+    car: &VehicleState,
+    slots: &[WeaponSlot],
+    class: WeaponClass,
+    origin: Vec3,
+) -> Option<usize> {
+    let away = |slot: &WeaponSlot| {
+        let at = (car.spec).muzzle_local_for_mount(&slot.mount, slot.turreted);
+        origin.distance_squared(car.position + car.rotation * at)
+    };
+    (slots.iter().enumerate())
+        .filter(|(_, slot)| slot.class == class)
+        .min_by(|(_, a), (_, b)| away(a).total_cmp(&away(b)))
+        .map(|(i, _)| i)
 }
 
 // 0x101cad50 compares +0x220 only for mount codes 0, 1 and 2.
@@ -630,7 +653,9 @@ impl WeaponSlot {
             } else {
                 Quat::IDENTITY
             };
-            return hp_world + shooter.rotation * (turned * Vec3::from_array(barrel));
+            let pivot = Vec3::from_array(self.pivot);
+            let end = pivot + turned * (Vec3::from_array(barrel) - pivot);
+            return hp_world + shooter.rotation * end;
         }
         let barrel_lead = if self.turreted { 1.1 } else { 0.85 };
         let muzzle = hp_world + aim_dir * barrel_lead;
@@ -760,6 +785,8 @@ impl WeaponSlot {
             } else {
                 0
             }],
+            pivot: wdf.turret_pivot,
+            shots: 0,
         }
     }
 
@@ -899,9 +926,13 @@ pub struct WeaponCatalog {
 }
 
 /// 0x101c82b7 looks the node `_PF` up in the weapon's model; 0x101c0dd3 fires from it.
-fn firing_points(wdf: &WeaponDef, vfs: &dyn VfsProvider) -> [Option<[f32; 3]>; 3] {
+/// Its turret turns about the node `GN` and leaves the stand alone (0x100894e7).
+fn firing_points(
+    wdf: &WeaponDef,
+    vfs: &dyn VfsProvider,
+) -> ([Option<[f32; 3]>; 3], Option<[f32; 3]>) {
     let Some(geometry) = wdf.geometry_files.first() else {
-        return [None; 3];
+        return ([None; 3], None);
     };
     let name = geometry.trim().to_ascii_lowercase();
     let stem = name.trim_end_matches(".six").trim_end_matches(".sbx");
@@ -910,7 +941,7 @@ fn firing_points(wdf: &WeaponDef, vfs: &dyn VfsProvider) -> [Option<[f32; 3]>; 3
         .ok()
         .and_then(|bytes| i82_formats::sbx::SbxModel::parse(&bytes).ok())
     else {
-        return [None; 3];
+        return ([None; 3], None);
     };
     let parents = model.scene_graph_parents();
     let below = |mut node: usize, roots: &[&str]| {
@@ -928,13 +959,18 @@ fn firing_points(wdf: &WeaponDef, vfs: &dyn VfsProvider) -> [Option<[f32; 3]>; 3
         }
         false
     };
-    [&["H_INTERNAL"][..], &["H_TOP"], &["H_TURRET", "H_TURRETED"]].map(|roots| {
+    const TURRET: &[&str] = &["H_TURRET", "H_TURRETED"];
+    let place = |end: &str, roots: &[&str]| {
         let node = (0..model.nodes.len()).find(|&i| {
             let name = model.nodes[i].name.to_ascii_uppercase();
-            name.ends_with("_PF") && below(i, roots)
+            name.ends_with(end) && below(i, roots)
         })?;
         Some(model.world_transform(node).w_axis.truncate().to_array())
-    })
+    };
+    (
+        [&["H_INTERNAL"][..], &["H_TOP"], TURRET].map(|roots| place("_PF", roots)),
+        place("GN", TURRET),
+    )
 }
 
 impl WeaponCatalog {
@@ -944,7 +980,9 @@ impl WeaponCatalog {
             if let Ok(bytes) = vfs.read_bytes(&file)
                 && let Ok(mut wdf) = parse_wdf(&decode_i82_text(&bytes))
             {
-                wdf.firing_points = firing_points(&wdf, vfs);
+                let (points, pivot) = firing_points(&wdf, vfs);
+                wdf.firing_points = points;
+                wdf.turret_pivot = pivot.unwrap_or_default();
                 by_id.insert(wdf.id.to_ascii_lowercase(), wdf.clone());
                 by_id.insert(file.trim_end_matches(".wdf").to_ascii_lowercase(), wdf);
             }
@@ -1016,6 +1054,8 @@ impl WeaponCatalog {
                 recharge_accum: 0.0,
                 firing_sound: "mortar.wav".to_string(),
                 barrel: None,
+                pivot: [0.0; 3],
+                shots: 0,
             })
         } else if low.contains("radar-x")
             || low.contains("radar_x")
@@ -1043,6 +1083,8 @@ impl WeaponCatalog {
                 recharge_accum: 0.0,
                 firing_sound: "mortar.wav".to_string(),
                 barrel: None,
+                pivot: [0.0; 3],
+                shots: 0,
             })
         } else if acid_thrower(name) {
             Some(WeaponSlot {
@@ -1070,6 +1112,8 @@ impl WeaponCatalog {
                 recharge_accum: 0.0,
                 firing_sound: "wacidthr.wav".to_string(),
                 barrel: None,
+                pivot: [0.0; 3],
+                shots: 0,
             })
         } else if low.contains("bouncing_missile") {
             // Retail ships the projectile (ctor 0x101ac910) but no weapon
@@ -1095,6 +1139,8 @@ impl WeaponCatalog {
                 recharge_accum: 0.0,
                 firing_sound: "wrockfire.wav".to_string(),
                 barrel: None,
+                pivot: [0.0; 3],
+                shots: 0,
             })
         } else if low.contains("popup") || low.contains("pop-up") || low.contains("gbilmin") {
             Some(WeaponSlot {
@@ -1118,6 +1164,8 @@ impl WeaponCatalog {
                 recharge_accum: 0.0,
                 firing_sound: "wminedrp.wav".to_string(),
                 barrel: None,
+                pivot: [0.0; 3],
+                shots: 0,
             })
         } else if low.contains("smoke_sprayer")
             || low.contains("smoke sprayer")
@@ -1144,6 +1192,8 @@ impl WeaponCatalog {
                 recharge_accum: 0.0,
                 firing_sound: "wsmodrop.wav".to_string(),
                 barrel: None,
+                pivot: [0.0; 3],
+                shots: 0,
             })
         } else {
             None
@@ -1266,6 +1316,8 @@ impl WeaponCatalog {
                     recharge_accum: 0.0,
                     firing_sound: "wlmgun.wav".to_string(),
                     barrel: None,
+                    pivot: [0.0; 3],
+                    shots: 0,
                 });
             }
         }
@@ -1298,6 +1350,8 @@ impl WeaponCatalog {
                     recharge_accum: 0.0,
                     firing_sound: "wflamthr.wav".to_string(),
                     barrel: None,
+                    pivot: [0.0; 3],
+                    shots: 0,
                 });
             }
         }
@@ -1750,7 +1804,7 @@ pub fn step_turret_slew(
             return;
         }
         let center = tgt.hull_center();
-        let pivot = shooter.spec.mount_local(&slot.mount, true);
+        let pivot = shooter.spec.mount_local(&slot.mount, true) + Vec3::from_array(slot.pivot);
         let direction = shooter.rotation.inverse() * (center - shooter.position) - pivot;
         let local = (glam::Quat::from_rotation_x(slot.turret_pitch)
             * glam::Quat::from_rotation_y(-slot.turret_yaw)
@@ -1961,6 +2015,7 @@ impl Emitters {
             slot.cooldown = 1. / slot.fire_rate;
         } else {
             slot.ammo -= 1;
+            slot.shots = slot.shots.wrapping_add(1);
             slot.cooldown = 1.0 / slot.fire_rate;
         }
 

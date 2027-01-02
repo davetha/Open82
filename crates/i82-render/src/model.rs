@@ -19,13 +19,13 @@ use crate::realism::{SurfaceClass, SurfaceMaps, flip_tangent_handedness, hdr_lam
 use crate::texture::{TextureCache, TextureRole};
 use crate::{
     AmbientPropAnimNode, BdyUvTriangle, BunkerTurret, CockpitGaugeKind, CockpitLampKind,
-    CockpitReadoutKind, GateAnimNode, HandgunSide, LampKind, MountedWeapon, RenderError,
-    RenderResult, SbxAnimClip, SbxAnimatedNode, SbxEyeSocket, SbxUvAnim, SwitchAnimNode,
-    VehicleCockpitArrow, VehicleCockpitGauge, VehicleCockpitLamp, VehicleCockpitRadarPanel,
-    VehicleCockpitReadout, VehicleCockpitVpit, VehicleCockpitWeaponPanel, VehicleCockpitWindshield,
-    VehicleExteriorBody, VehicleHeadlightProjector, VehicleLamp, VehicleMortar, VehiclePaintMesh,
-    VehiclePaintSurface, VehiclePovHandgunRig, VehicleRegenGlow, VehicleRobotLimb,
-    VehicleRotorBlade, VehicleShockSkin, VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
+    CockpitReadoutKind, GateAnimNode, GunPart, HandgunSide, LampKind, MountedGun, MountedWeapon,
+    RenderError, RenderResult, SbxAnimClip, SbxAnimatedNode, SbxEyeSocket, SbxUvAnim,
+    SwitchAnimNode, VehicleCockpitArrow, VehicleCockpitGauge, VehicleCockpitLamp,
+    VehicleCockpitRadarPanel, VehicleCockpitReadout, VehicleCockpitVpit, VehicleCockpitWeaponPanel,
+    VehicleCockpitWindshield, VehicleExteriorBody, VehicleHeadlightProjector, VehicleLamp,
+    VehicleMortar, VehiclePaintMesh, VehiclePaintSurface, VehiclePovHandgunRig, VehicleRegenGlow,
+    VehicleRobotLimb, VehicleRotorBlade, VehicleShockSkin, VehicleSteeringWheel, VehicleWheel,
     VehicleWheelRimMesh,
 };
 
@@ -3082,6 +3082,8 @@ pub fn spawn_sbx_model_opts(
             }
         }
 
+        let gun_part = GunPart::new(model, node_idx, lod, root);
+
         let mut by_mat: BTreeMap<u16, Vec<(usize, &SbxFace)>> = BTreeMap::new();
         for (fi, face) in mesh.faces.iter().enumerate() {
             by_mat
@@ -3299,6 +3301,9 @@ pub fn spawn_sbx_model_opts(
             #[cfg(not(target_arch = "wasm32"))]
             if detailed_here {
                 submesh.insert(crate::remaster::beyond_detail());
+            }
+            if let Some(part) = &gun_part {
+                submesh.insert(part.clone());
             }
             if mat_is_paint.get(mat_idx as usize).copied().unwrap_or(false) {
                 submesh.insert(VehiclePaintMesh);
@@ -3562,7 +3567,7 @@ fn rotor_speed(animations: &[SbxNodeAnim]) -> f32 {
     18.0
 }
 
-fn mat4_from_d3d_rows(rows: &[[f32; 4]; 4]) -> Mat4 {
+pub(crate) fn mat4_from_d3d_rows(rows: &[[f32; 4]; 4]) -> Mat4 {
     Mat4::from_cols(
         Vec4::new(rows[0][0], rows[0][1], rows[0][2], rows[0][3]),
         Vec4::new(rows[1][0], rows[1][1], rows[1][2], rows[1][3]),
@@ -3628,6 +3633,37 @@ fn sample_sbx_at(clip: &SbxAnimClip, t: f32, mut tf: Transform) -> Transform {
         }
     }
     tf
+}
+
+/// Every clip of a node that moves the node itself.
+pub(crate) fn sbx_clips(node: &i82_formats::sbx::SbxNode, local_tf: Transform) -> Vec<SbxAnimClip> {
+    node.animations
+        .iter()
+        .filter_map(|anim| match anim {
+            SbxNodeAnim::Transform {
+                duration,
+                rotations,
+                positions,
+                scales,
+                ..
+            } => Some(SbxAnimClip {
+                duration: *duration,
+                rotations: rotations
+                    .iter()
+                    .map(|k| (k.time, sbx_rotation(k.value, local_tf.rotation)))
+                    .collect(),
+                positions: positions
+                    .iter()
+                    .map(|k| (k.time, Vec3::from_array(k.value)))
+                    .collect(),
+                scales: scales
+                    .iter()
+                    .map(|k| (k.time, Vec3::from_array(k.value)))
+                    .collect(),
+            }),
+            SbxNodeAnim::VertexMorph { .. } => None,
+        })
+        .collect()
 }
 
 // SBX quaternions encode the inverse of the basis obtained by loading the
@@ -4100,34 +4136,7 @@ fn spawn_sbx_animated_rig_inner(
         .collect();
     for (idx, node) in model.nodes.iter().enumerate() {
         let local_tf = safe_transform_from_mat4(mat4_from_d3d_rows(&node.local_transform));
-        let clips: Vec<SbxAnimClip> = node
-            .animations
-            .iter()
-            .filter_map(|anim| match anim {
-                SbxNodeAnim::Transform {
-                    duration,
-                    rotations,
-                    positions,
-                    scales,
-                    ..
-                } => Some(SbxAnimClip {
-                    duration: *duration,
-                    rotations: rotations
-                        .iter()
-                        .map(|k| (k.time, sbx_rotation(k.value, local_tf.rotation)))
-                        .collect(),
-                    positions: positions
-                        .iter()
-                        .map(|k| (k.time, Vec3::from_array(k.value)))
-                        .collect(),
-                    scales: scales
-                        .iter()
-                        .map(|k| (k.time, Vec3::from_array(k.value)))
-                        .collect(),
-                }),
-                SbxNodeAnim::VertexMorph { .. } => None,
-            })
-            .collect();
+        let clips = sbx_clips(node, local_tf);
 
         let parent_ent = parents[idx].map_or(root, |i| node_entities[i]);
         let ent = node_entities[idx];
@@ -4839,12 +4848,7 @@ pub fn spawn_vehicle_with_cockpit_opt(
                     images,
                 ) {
                     commands.entity(went).insert(MountedWeapon);
-                    if is_turret {
-                        commands.entity(went).insert(VehicleWeaponTurret {
-                            slot_index,
-                            base_rotation: tf.rotation,
-                        });
-                    }
+                    (commands.entity(went)).insert(MountedGun::new(slot_index, tf.rotation));
                     // A roof gun would hang in the windscreen, so it goes with the body.
                     if tf.translation.y > eye_height {
                         commands.entity(went).insert(VehicleExteriorBody);
@@ -5113,7 +5117,6 @@ pub fn spawn_cut_motorcycle(
         .spawn((
             Transform::from_scale(Vec3::splat(BIKE_SCALE)),
             Visibility::default(),
-            VehicleExteriorBody,
             ChildOf(bike_root),
         ))
         .id();
@@ -5264,7 +5267,9 @@ pub fn spawn_cut_motorcycle(
 
     // Spawn spinning front wheel + matching cloned rear wheel from original CCE_BIK1 `tirefront1`.
     // Center wheel vertices around the tire's bounding-box center so VehicleWheel spins cleanly around its axle.
-    if let Some(ti) = tire_node_idx
+    // A burnt one has lost its wheels already.
+    if !burnt
+        && let Some(ti) = tire_node_idx
         && let Some(tire_mesh) = &model.nodes[ti].mesh
     {
         let mut min_v = Vec3::splat(f32::MAX);
@@ -5385,12 +5390,7 @@ pub fn spawn_cut_motorcycle(
             images,
         ) {
             commands.entity(went).insert(MountedWeapon);
-            if is_turret {
-                commands.entity(went).insert(VehicleWeaponTurret {
-                    slot_index,
-                    base_rotation: tf.rotation,
-                });
-            }
+            (commands.entity(went)).insert(MountedGun::new(slot_index, tf.rotation));
         }
     }
 

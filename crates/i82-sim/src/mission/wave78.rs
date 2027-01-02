@@ -11939,6 +11939,15 @@ fn wave139_window() {
         sim.step(FIXED_DT, &cmd);
         let ammo = sim.vehicle_weapons[0][0].ammo;
         assert_eq!(ammo, if direct || side == 0 { 49 } else { 50 });
+        let count = |sim: &crate::SimSession| sim.projectiles.iter().filter(|p| p.from_handgun).count();
+        // 0x1007afa0: the arm comes out first, for two thirds of a second.
+        for _ in 1..53 {
+            assert_eq!(count(&sim), 0);
+            sim.step(FIXED_DT, &cmd);
+        }
+        for _ in 0..3 {
+            sim.step(FIXED_DT, &cmd);
+        }
         let shots: Vec<_> = sim.projectiles.iter().filter(|p| p.from_handgun).collect();
         assert_eq!(shots.len(), usize::from(side != 0));
         if let Some(p) = shots.first() {
